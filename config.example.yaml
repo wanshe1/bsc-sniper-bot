@@ -1,0 +1,201 @@
+# ====================================================================
+# BSC 低延迟早期代币风控狙击与止盈止损机器人 (100U 严选防坑+保本波段版)
+# ====================================================================
+
+web:
+  enabled: true
+  listen_addr: "0.0.0.0:8080"
+  auth_password: ""
+
+network:
+  http_rpc: "https://bsc-rpc.publicnode.com"
+  wss_rpc: "wss://bsc-rpc.publicnode.com"
+  anti_mev_rpc: "https://puissant-bsc.48.club"
+  per_attempt_timeout_ms: 1800
+  chain_id: 56
+  ipfs_gateway: "https://ipfs.io/ipfs/"
+  poll_blocks_ms: 1200
+
+execution:
+  dry_run: true
+  private_key: ""
+  buy_amount_bnb: 0.036
+  max_slippage_bps: 1200
+  gas_price_multiplier: 1.15
+  max_gas_gwei: 5.0
+  buy_gas_limit: 450000
+  sell_gas_limit: 500000
+  pre_approve: true
+
+flap:
+  enabled: true
+  early_momentum:
+    enabled: false              # 暂停：11-29~12-01 13 笔亏 -0.0425 BNB（charizard/ECCLESIA 闪崩）
+    min_token_age_seconds: 25   # 开盘至少存活满 25 秒，躲开前 15 秒分仓对倒秒砸盘
+    min_progress: 0.20          # 对齐 ~3.0 BNB 储备水位
+    max_progress: 0.60
+    min_unique_buyers: 5        # 至少 5 个真实买家(已剔除8U以下刷量粉尘)
+    min_net_inflow_bnb: 0.90    # 90 秒净流入 >= 0.9 BNB
+    max_single_buyer_share: 0.55
+    window_seconds: 90
+    # 大户集中度（按创建以来每个钱包的持币量，占已买出筹码比例）
+    max_top1_holder_share: 0.30   # 单个钱包持有 > 30% 不买
+    max_top3_holder_share: 0.50   # 前 3 名合计 > 50% 不买
+    max_creator_share: 0.20       # 项目方持有 > 20% 不买
+    require_full_history: true    # 必须观测到创世区块(防重启后盲买重启前已捆绑的盘子如 Nova)
+    # 买卖盘质量 / 防追高
+    recent_window_seconds: 30
+    max_recent_sell_ratio: 0.65   # 最近 30 秒卖出/买入 > 0.65 且卖出 >= 0.25 BNB 不买
+    max_recent_single_sell_bnb: 1.00  # 最近 30 秒出现 >= 1.0 BNB 单笔卖出不买（复盘：0.5 误伤 XDOG/JENSEN）
+    max_progress_jump: 0.32       # 进度 >= 40% 且 30 秒内暴涨 > 32% 视为高位直线拉盘不追（早期起飞不拦）
+    # 防捆绑：开盘块 >=4 笔买入且合计 >= 0.5 BNB 才算老鼠仓（忽略小额抢跑机器人）
+    bundle_min_bnb: 0.50
+
+  graduation_snipe:
+    enabled: true
+    min_progress: 0.74
+    max_progress: 0.90
+    min_recent_buys: 3
+    max_sell_pressure_ratio: 0.45
+
+  risk:
+    min_reserve_bnb: 3.0        # 要求内盘真实储备 >= 3.0 BNB
+    pure_bnb_only: true         # 强制要求原生 BNB 池，100% 屏蔽 FXIon 等山寨计价币陷阱
+    max_buy_tax_bps: 100
+    max_sell_tax_bps: 100
+    max_creator_recent_tokens: 2
+    max_creator_nonce: 500
+    require_socials: false
+    min_score: 68
+
+fourmeme:
+  enabled: true
+  early_momentum:
+    enabled: false              # 暂停：Four.meme 早盘 0/2 (GHOST/Bin)，V5.1 修复验证前先停
+    min_token_age_seconds: 25
+    min_progress: 0.30          # 抬高到 >=30%(~5.5 BNB) 跳过 3~4.5 BNB 农场盘重灾区
+    max_progress: 0.62
+    min_unique_buyers: 8
+    min_net_inflow_bnb: 1.50
+    max_single_buyer_share: 0.55
+    window_seconds: 90
+    max_top1_holder_share: 0.30
+    max_top3_holder_share: 0.50
+    max_creator_share: 0.20
+    require_full_history: true
+    recent_window_seconds: 30
+    max_recent_sell_ratio: 0.65
+    max_recent_single_sell_bnb: 1.20
+    max_progress_jump: 0.32
+    bundle_min_bnb: 0.50
+
+  graduation_snipe:
+    enabled: true
+    min_progress: 0.76
+    max_progress: 0.92
+    min_recent_buys: 3
+    max_sell_pressure_ratio: 0.45
+
+  risk:
+    min_reserve_bnb: 5.5
+    pure_bnb_only: true         # 只买原生 BNB 计价内盘（拦截 USD1/USDT/ASTER 等非 BNB 盘）
+    max_buy_tax_bps: 150        # Four.meme 标准交易费 1%(100bps)，拦截高税 TaxToken
+    max_sell_tax_bps: 150
+    max_creator_recent_tokens: 2
+    max_creator_nonce: 500
+    require_socials: false
+    min_score: 68
+
+pancake:
+  enabled: true
+  enable_v2: true
+  enable_v3: true
+  risk:
+    skip_launchpad_graduated: true # 屏蔽刚从发射台毕业上外盘的前期获利盘倾泻飞刀
+    min_liquidity_bnb: 8.0
+    min_lp_burned_pct: 85.0
+    min_pool_token_share_pct: 75.0 # 要求池内代币占流通总量 >= 75%，拦截外部老鼠仓/空投砸盘池
+    sim_buy_bnb: 0.02
+    max_buy_tax_bps: 500
+    max_sell_tax_bps: 500
+    max_sell_gas: 750000
+    use_goplus: true
+    reject_mintable: true
+    reject_blacklist: true
+    min_score: 70
+
+# 追高热度吃 30~50% 中段策略（方案 A 内盘真龙 + 方案 B 外盘热榜波段）
+hot_chase:
+  enabled: true
+  inner_leader:
+    enabled: true
+    window_seconds: 60
+    min_progress: 0.35          # 35%~68% 确认真共识、毕业前吃中段
+    max_progress: 0.68
+    min_unique_buyers: 10       # 60 秒至少 10 个独立真实买家
+    min_net_inflow_bnb: 2.0
+    min_reserve_bnb: 5.0
+    max_eoa_buyer_share: 0.25   # 极度分散：单钱包买量 <= 25%
+    max_contract_share: 0.40    # 合约买量 <= 40%（绝不碰庄家刷量）
+    max_top1_holder_share: 0.22
+    max_top3_holder_share: 0.40
+    max_creator_share: 0.15
+    require_symbol_leader: true # 同名热点（如豆甜）只认储备遥遥领先的龙一
+  outer_trend:
+    enabled: true               # 重新开启测试（已接入 300 区块链上真实 BNB 资金流 + 单块砸盘农场校验）
+    poll_seconds: 20            # 每 20 秒扫 GeckoTerminal BSC 热榜/新池异动（免费免 Key）
+    min_liquidity_usd: 18000    # 流动性 $18k~$500k，深度够、防一笔砸穿 -60%
+    max_liquidity_usd: 500000
+    min_pool_age_minutes: 3.0   # 跳过刚开池前 3 分钟乱砸阶段
+    min_m5_buys: 20             # 5 分钟至少 20 笔买入
+    min_m5_sells: 3             # 至少 3 笔卖出（先筛掉 0 卖单貔貅）
+    min_buy_sell_ratio: 1.2     # 买单笔数 >= 卖单 1.2 倍（实盘真实 BNB 净流入由后续链上 300 区块校验兜底）
+    min_m5_volume_usd: 3000     # 5 分钟成交 >= $3,000
+    min_m5_change_pct: 6.0      # 5 分钟涨幅 +6% ~ +38%（刚起爆不接末班车）
+    max_m5_change_pct: 38.0
+    max_h1_change_pct: 150.0    # 1 小时已涨超 150% 不追
+    cooldown_minutes: 30
+    flow_lookback_blocks: 300        # 链上校验最近 300 区块(~2 分钟)真实 BNB 买卖金额
+    max_flow_sell_buy_ratio: 0.70    # 卖出金额 > 买入金额 70% 拒单（笔数比会被刷量农场伪造）
+    max_block_sell_reserve_pct: 4.0  # 单区块集中卖出 >= 储备 4% 拒单（刷量农场定期集中砸盘特征）
+  exit:
+    tp1_pct: 25.0               # 追热专属：涨 +25% 先卖 50% 锁利
+    tp1_sell_ratio: 0.50
+    tp2_pct: 45.0               # 涨 +45% 全部清仓（稳吃 30~50 点）
+    hard_stop_loss_pct: -12.0   # 追错了快砍：-12% 硬止损
+    breakeven_activate_pct: 12.0
+    breakeven_floor_pct: 5.0
+    trailing_activate_pct: 18.0
+    trailing_drawdown_pct: 6.0  # 移动止盈收紧到 6% 回撤
+    max_hold_minutes: 5         # 5 分钟不拉说明热度退潮直接离场
+
+position:
+  max_open_positions: 3
+  symbol_cooldown_minutes: 30
+  poll_interval_ms: 750
+  tp0_pct: 10.0                 # 涨 +10% 先卖 30% 锁利（CiCi 峰值 +14% 后被砸，提前落袋一部分）
+  tp0_sell_ratio: 0.30
+  tp1_pct: 38.0                 # 涨 +38% 出剩余 80%（搭配 TP0 合计必回 >109% 本金，尾仓归零也稳赚）
+  tp1_sell_ratio: 0.80
+  tp2_pct: 110.0                # 涨 +110% 全部清仓
+  hard_stop_loss_pct: -15.0     # 硬止损收紧至 -15%
+  breakeven_activate_pct: 12.0  # 涨过 +12% 自动推保本锁
+  breakeven_floor_pct: 6.0      # 设在 +6% 抵消 1% 卖税+Gas+1区块滑点，避免回吐变微亏
+  trailing_activate_pct: 18.0   # 涨满 +18% 开启移动回撤止盈
+  trailing_drawdown_pct: 8.0    # 从高点回撤 8% 立即止盈落袋
+  max_hold_minutes: 8           # 8 分钟不拉盘果断换仓
+  hard_max_hold_minutes: 20     # 绝对最长持仓 20 分钟（含 TP1 后尾仓，防 30 分钟慢速隐蔽增发/撤池）
+  emergency_lp_drop_pct: 35.0
+  flap_reserve_drop_pct: 25.0
+  curve_single_sell_exit_pct: 15.0 # 内盘单笔卖出 >= 峰值储备 15% 立即清仓（不再等累计 -25%）
+  curve_burst_sell_exit_pct: 18.0  # 内盘 3 秒内多钱包合计卖出 >= 峰值储备 18% 立即清仓（协同砸盘）
+  daily_take_profit_bnb: 0.048
+  daily_max_loss_bnb: 0.037
+
+telegram:
+  enabled: false
+  bot_token: ""
+  chat_id: ""
+
+storage:
+  data_dir: "./data"

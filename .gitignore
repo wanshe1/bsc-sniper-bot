@@ -1,0 +1,22 @@
+# Compiled binaries
+bsc-sniper-bot
+bsc-sniper-bot.exe
+build/
+*.exe
+*.out
+
+# Local secrets & runtime configuration (use config.example.yaml as template)
+config.yaml
+*.bak*
+.env
+.env.*
+
+# Runtime state, positions, trade logs & reject journals
+data/
+*.log
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

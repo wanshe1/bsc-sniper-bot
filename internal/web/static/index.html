@@ -1,0 +1,1581 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BSC Sniper Pro — Flap.sh & PancakeSwap 自动风控交易终端</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131822;
+    --panel-alt: #19202e;
+    --border: #252f42;
+    --text: #e6edf3;
+    --muted: #8b98ad;
+    --accent: #f0b90b;
+    --accent-hover: #fcd535;
+    --green: #0ecb81;
+    --green-bg: rgba(14, 203, 129, 0.14);
+    --red: #f6465d;
+    --red-bg: rgba(246, 70, 93, 0.14);
+    --blue: #3b82f6;
+    --amber: #f59e0b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 22px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 50;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 17px;
+    font-weight: 700;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+  .brand-dot.paused {
+    background: var(--amber);
+    box-shadow: 0 0 10px var(--amber);
+  }
+  .header-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .pill {
+    padding: 5px 11px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .pill strong { color: var(--text); }
+  .badge-dry {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.4);
+  }
+  .badge-live {
+    background: var(--red-bg);
+    color: #ff6b81;
+    border: 1px solid rgba(246, 70, 93, 0.45);
+  }
+
+  /* Layout */
+  .container {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 18px 22px 48px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .kpi-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 15px 18px;
+  }
+  .kpi-label {
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .kpi-val {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.3px;
+  }
+  .kpi-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  .pos-green { color: var(--green); }
+  .neg-red { color: var(--red); }
+
+  /* Tabs */
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 18px;
+  }
+  .tab-btn {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    padding: 10px 18px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    transition: all 0.15s;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  /* Cards & Forms */
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px;
+    margin-bottom: 18px;
+  }
+  .card-title {
+    font-size: 15px;
+    font-weight: 700;
+    margin-bottom: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .snipe-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+  input[type="text"], input[type="password"], input[type="number"], select {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 13px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  .btn {
+    padding: 8px 15px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.15s, transform 0.05s;
+  }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); color: #111; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-green { background: var(--green); color: #061a11; }
+  .btn-red { background: var(--red); color: #fff; }
+  .btn-outline {
+    background: var(--panel-alt);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  .btn-outline:hover { border-color: var(--muted); }
+  .btn-xs { padding: 4px 9px; font-size: 12px; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    text-align: left;
+    padding: 11px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 12px;
+    background: rgba(255,255,255,0.02);
+  }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .tag {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .tag-flap { background: rgba(59, 130, 246, 0.18); color: #60a5fa; }
+  .tag-fm { background: rgba(168, 85, 247, 0.22); color: #c084fc; }
+  .tag-pcs { background: rgba(240, 185, 11, 0.16); color: #fcd535; }
+  .tag-pass { background: var(--green-bg); color: var(--green); }
+  .tag-reject { background: var(--red-bg); color: var(--red); }
+
+  /* Inspect Result Box */
+  .inspect-box {
+    margin-top: 14px;
+    padding: 14px;
+    border-radius: 8px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    display: none;
+  }
+  .inspect-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .inspect-item {
+    background: var(--bg);
+    padding: 9px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+  .inspect-item span { display: block; font-size: 11px; color: var(--muted); }
+  .inspect-item strong { font-size: 14px; }
+
+  /* Settings Grid */
+  .cfg-section {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+  }
+  .form-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .form-row label { color: var(--muted); font-size: 13px; }
+  .form-row input[type="number"], .form-row input[type="text"], .form-row input[type="password"] {
+    width: 170px;
+  }
+
+  /* Log Viewer */
+  .log-console {
+    background: #07090d;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    height: 520px;
+    overflow-y: auto;
+    padding: 12px;
+    font-family: Consolas, "SFMono-Regular", Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.55;
+    color: #c9d1d9;
+  }
+  .log-line { padding: 1px 0; border-bottom: 1px dashed rgba(255,255,255,0.03); word-break: break-all; }
+  .log-line.buy { color: var(--green); }
+  .log-line.sell { color: var(--accent); }
+  .log-line.err { color: var(--red); }
+
+  /* Login Modal */
+  .modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.82);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 200;
+  }
+  .modal-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    width: 360px;
+    padding: 24px;
+  }
+  .toast {
+    position: fixed;
+    right: 22px;
+    bottom: 22px;
+    padding: 11px 18px;
+    border-radius: 8px;
+    background: #1f2937;
+    border: 1px solid var(--accent);
+    color: var(--text);
+    font-weight: 600;
+    z-index: 300;
+    display: none;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+</style>
+</head>
+<body>
+
+<!-- Login Modal -->
+<div class="modal-mask" id="loginModal">
+  <div class="modal-card">
+    <h3 style="margin-bottom:8px;">终端安全解锁</h3>
+    <p style="font-size:12px;color:var(--muted);margin-bottom:16px;">请输入服务器 WebUI 管理密码以继续操作</p>
+    <input type="password" id="loginPwd" placeholder="输入访问密码..." style="width:100%;margin-bottom:12px;" onkeydown="if(event.key==='Enter')doLogin()" />
+    <button class="btn btn-primary" style="width:100%;" onclick="doLogin()">解锁进入控制台</button>
+    <p id="loginErr" style="color:var(--red);font-size:12px;margin-top:8px;"></p>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- Top Navigation Bar -->
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-dot" id="engineDot"></span>
+    <span>BSC Sniper Pro</span>
+    <span style="font-size:12px;color:var(--muted);font-weight:400;">Flap.sh + Four.meme + PancakeSwap V2/V3</span>
+  </div>
+  <div class="header-right">
+    <span class="pill" id="modeBadge">模式加载中...</span>
+    <span class="pill" id="rpcPoolBadge">RPC池: --</span>
+    <span class="pill">区块高度: <strong id="headBlock">--</strong></span>
+    <span class="pill">钱包: <strong id="walletAddr">未配置私钥</strong> (<strong id="walletBal">0.0000</strong> BNB)</span>
+    <button class="btn btn-outline" id="toggleEngineBtn" onclick="toggleEngine()">暂停自动开新仓</button>
+  </div>
+</header>
+
+<main class="container">
+  <!-- KPI Cards -->
+  <section class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">当前持仓 / 仓位上限</div>
+      <div class="kpi-val" id="kpiOpen">0 / 5</div>
+      <div class="kpi-sub">持仓浮动盈亏: <span id="kpiUnrealized">0.0000 BNB</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">今日净收益 & 每日目标熔断 (北京时间)</div>
+      <div class="kpi-val" id="kpiToday">+0.0000 BNB</div>
+      <div class="kpi-sub" id="kpiDailyRule">累计净收益: +0.0000 BNB</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">平仓胜率 (Win Rate)</div>
+      <div class="kpi-val" id="kpiWinRate">0.0%</div>
+      <div class="kpi-sub" id="kpiClosedSub">盈利 0 笔 / 共平仓 0 笔</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">实时风控雷达统计</div>
+      <div class="kpi-val" id="kpiSignals">0</div>
+      <div class="kpi-sub" id="kpiSignalsSub">通过买入: 0 | 风控拦截: 0</div>
+    </div>
+  </section>
+
+  <!-- Tabs -->
+  <nav class="tabs">
+    <button class="tab-btn active" onclick="switchTab('positions', this)">当前持仓 & 手动交易</button>
+    <button class="tab-btn" onclick="switchTab('radar', this)">实时风控雷达流</button>
+    <button class="tab-btn" onclick="switchTab('history', this)">历史成交账本</button>
+    <button class="tab-btn" onclick="switchTab('journal', this)">拦截复盘</button>
+    <button class="tab-btn" onclick="switchTab('settings', this)">策略参数与实盘配置</button>
+    <button class="tab-btn" onclick="switchTab('logs', this)">实时运行日志</button>
+  </nav>
+
+  <!-- TAB 1: Active Positions & Manual Snipe -->
+  <section class="tab-pane active" id="tab-positions">
+    <div class="card">
+      <div class="card-title">
+        <span>手动代币风控体检 & 一键狙击买入（买后自动纳入 TP/SL 止盈止损托管）</span>
+      </div>
+      <div class="snipe-bar">
+        <input type="text" id="manualToken" placeholder="粘贴 BSC 代币合约地址 0x..." style="flex:1;min-width:280px;" />
+        <select id="manualPlatform">
+          <option value="AUTO">自动识别 (Flap / Four.meme / Pancake V2/V3)</option>
+          <option value="FLAP">强制 Flap.sh 内盘</option>
+          <option value="FOURMEME">强制 Four.meme 内盘</option>
+          <option value="PANCAKE_V2">强制 PancakeSwap V2</option>
+          <option value="PANCAKE_V3">强制 PancakeSwap V3</option>
+        </select>
+        <input type="number" id="manualBuyBNB" step="0.01" min="0.001" value="0.03" style="width:110px;" title="买入 BNB 金额" />
+        <span style="color:var(--muted);font-size:12px;">BNB</span>
+        <button class="btn btn-outline" id="btnInspect" onclick="inspectManualToken()">立即风控体检</button>
+        <button class="btn btn-green" id="btnManualBuy" onclick="buyManualToken()">立即买入并托管</button>
+      </div>
+
+      <div class="inspect-box" id="inspectBox"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>当前持仓实时监控（每 1.5 秒链上询价自动触发翻倍出本 / 移动止盈 / 硬止损）</span>
+        <span style="font-size:12px;color:var(--muted);" id="lastRefreshTxt"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>代币 / 合约</th>
+              <th>平台 / 策略</th>
+              <th>模式</th>
+              <th>成本 (BNB)</th>
+              <th>已落袋 (BNB)</th>
+              <th>当前估值</th>
+              <th>实时盈亏</th>
+              <th>最高浮盈</th>
+              <th>TP1 出本</th>
+              <th>持仓时长</th>
+              <th>看线链接</th>
+              <th>手动操作</th>
+            </tr>
+          </thead>
+          <tbody id="openPosBody">
+            <tr><td colspan="12" style="text-align:center;color:var(--muted);padding:28px;">暂无活跃持仓，正在实时监听 Flap.sh 与 PancakeSwap 新币信号...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: Live Risk Radar -->
+  <section class="tab-pane" id="tab-radar">
+    <div class="card">
+      <div class="card-title">
+        <span>实时信号捕获与双风控评估流水（最近 80 条）</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>代币</th>
+              <th>平台 / 策略</th>
+              <th>池子 / 内盘进度</th>
+              <th>买税 / 卖税</th>
+              <th>安全分</th>
+              <th>动作与拦截原因</th>
+              <th>耗时</th>
+              <th>快捷操作</th>
+            </tr>
+          </thead>
+          <tbody id="radarBody">
+            <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:28px;">等待新区块信号触发...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: Reject Journal Review -->
+  <section class="tab-pane" id="tab-journal">
+    <div class="card">
+      <div class="card-title">
+        <span>拦截原因统计（持久化保存，Flap 被拦的币 10 分钟后自动回看走势）</span>
+        <span>
+          <select id="journalDay" onchange="loadJournal()" style="width:auto;"></select>
+          <select id="journalStage" onchange="loadJournal()" style="width:auto;">
+            <option value="">全部环节</option>
+            <option value="FLAP_FILTER">内盘质量过滤 (Flap / Four.meme)</option>
+            <option value="ANTI_BUNDLE">防捆绑</option>
+            <option value="RISK_REJECT">风控拒绝</option>
+            <option value="SKIP">通过但未买</option>
+            <option value="HOT_FILTER">追热过滤 (方案A/B)</option>
+            <option value="NEAR_MISS">差一点达标（基础门槛）</option>
+          </select>
+          <button class="btn btn-outline btn-xs" onclick="loadJournal()">刷新</button>
+        </span>
+      </div>
+      <div class="kpi-sub" style="margin-bottom:10px;">
+        回看判定：拦截后 10 分钟内 Flap 进度最高涨了 ≥15 个百分点或已毕业 = <span class="neg-red">错过拉盘</span>；
+        10 分钟后进度比拦截时低 ≥5 个百分点 = <span class="pos-green">躲过下跌</span>；其余 = 横盘。
+        回看数量按币去重（同一个币重复检测只算一次）。某个原因“错过拉盘”明显多于“躲过下跌”，说明这条规则拦得太严。
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>环节</th>
+              <th>拦截原因</th>
+              <th>触发次数</th>
+              <th>币数</th>
+              <th>已回看(币)</th>
+              <th>错过拉盘</th>
+              <th>躲过下跌</th>
+              <th>横盘</th>
+              <th>后来毕业</th>
+              <th>平均最高进度变化</th>
+            </tr>
+          </thead>
+          <tbody id="journalStatsBody">
+            <tr><td colspan="10" style="text-align:center;color:var(--muted);padding:28px;">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>拦截明细（最近 300 条）</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>代币</th>
+              <th>平台</th>
+              <th>环节</th>
+              <th>原因详情</th>
+              <th>拦截时进度</th>
+              <th>10 分钟后（最高 / 最终）</th>
+              <th>判定</th>
+            </tr>
+          </thead>
+          <tbody id="journalRecentBody">
+            <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:28px;">暂无数据</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: Trade History -->
+  <section class="tab-pane" id="tab-history">
+    <div class="card">
+      <div class="card-title">
+        <span>历史买卖成交明细 (`trades.jsonl`)</span>
+        <button class="btn btn-outline btn-xs" onclick="resetDryRun()">清空模拟盘测试记录</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>方向</th>
+              <th>模式</th>
+              <th>代币</th>
+              <th>平台</th>
+              <th>金额 (BNB)</th>
+              <th>触发原因</th>
+              <th>累计盈亏</th>
+              <th>交易哈希</th>
+            </tr>
+          </thead>
+          <tbody id="tradesBody">
+            <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:28px;">暂无历史成交记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: Settings & Hot Reload -->
+  <section class="tab-pane" id="tab-settings">
+    <div class="card">
+      <div class="card-title">
+        <span>在线参数配置（保存后内存立即热更新生效，无需重启服务）</span>
+        <button class="btn btn-primary" onclick="saveConfig()">保存并立即热更新生效</button>
+      </div>
+
+      <div class="cfg-section">
+        <!-- Execution -->
+        <div class="card" style="margin-bottom:0;background:var(--panel-alt);">
+          <div class="card-title">1. 交易执行与实盘开关</div>
+          <div class="form-row">
+            <label>模拟盘模式 (Dry-Run，关闭即为真金实盘)</label>
+            <input type="checkbox" id="cfg_dry_run" />
+          </div>
+          <div class="form-row">
+            <label>热钱包私钥 (留空或 ******** 保持不变)</label>
+            <input type="password" id="cfg_private_key" placeholder="输入私钥切换实盘" />
+          </div>
+          <div class="form-row">
+            <label>单笔自动买入金额 (BNB)</label>
+            <input type="number" step="0.005" id="cfg_buy_bnb" />
+          </div>
+          <div class="form-row">
+            <label>最大滑点容忍 (bps, 1200=12%)</label>
+            <input type="number" step="50" id="cfg_slippage" />
+          </div>
+          <div class="form-row">
+            <label>Gas 竞价倍率 (如 1.15)</label>
+            <input type="number" step="0.05" id="cfg_gas_mult" />
+          </div>
+          <div class="form-row">
+            <label>买入后自动预授权 (Pre-Approve)</label>
+            <input type="checkbox" id="cfg_pre_approve" />
+          </div>
+        </div>
+
+        <!-- Position TP/SL -->
+        <div class="card" style="margin-bottom:0;background:var(--panel-alt);">
+          <div class="card-title">2. 仓位风控与五重止盈止损</div>
+          <div class="form-row">
+            <label>最大同时持仓数量 / 同名仿盘冷却(分钟)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" id="cfg_max_pos" style="width:80px;" />
+              <input type="number" id="cfg_sym_cd" style="width:80px;" title="同名代币冷却分钟数" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>TP0 早期锁利涨幅 (%，0 = 关闭)</label>
+            <input type="number" step="1" id="cfg_tp0_pct" />
+          </div>
+          <div class="form-row">
+            <label>TP0 卖出仓位比例 (0.4 = 先卖 40%)</label>
+            <input type="number" step="0.05" id="cfg_tp0_ratio" />
+          </div>
+          <div class="form-row">
+            <label>TP1 第一档止盈涨幅 (%)</label>
+            <input type="number" step="5" id="cfg_tp1_pct" />
+          </div>
+          <div class="form-row">
+            <label>TP1 卖出仓位比例 (0.5 = 卖一半出本)</label>
+            <input type="number" step="0.05" id="cfg_tp1_ratio" />
+          </div>
+          <div class="form-row">
+            <label>TP2 清仓止盈涨幅 (%)</label>
+            <input type="number" step="10" id="cfg_tp2_pct" />
+          </div>
+          <div class="form-row">
+            <label>硬止损 (%) / 保本激活 (%) / 保本垫 (%)</label>
+            <div style="display:flex;gap:5px;">
+              <input type="number" step="1" id="cfg_sl_pct" style="width:55px;" title="硬止损%" />
+              <input type="number" step="1" id="cfg_be_act" style="width:55px;" title="摸到多少%涨幅自动激活保本锁" />
+              <input type="number" step="0.5" id="cfg_be_floor" style="width:55px;" title="激活保本后回落到多少%自动平仓" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>移动止盈激活涨幅 (%) / 回撤幅度 (%)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" id="cfg_trail_act" style="width:80px;" />
+              <input type="number" id="cfg_trail_dd" style="width:80px;" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>滞涨超时(分) / 尾仓硬上限(分) / 撤池(%) / 砸盘(%)</label>
+            <div style="display:flex;gap:5px;">
+              <input type="number" id="cfg_hold_min" style="width:52px;" title="未达 TP1 且涨幅 <15% 超时清仓（分钟）" />
+              <input type="number" id="cfg_hard_hold_min" style="width:52px;" title="绝对最长持仓上限（含 TP1 后尾仓，0=不限）" />
+              <input type="number" id="cfg_lp_drop" style="width:52px;" />
+              <input type="number" id="cfg_flap_drop" style="width:55px;" title="Flap内盘储备金峰值回撤逃生比例%" />
+              <input type="number" id="cfg_curve_single_sell" style="width:55px;" title="内盘单笔卖出 >= 峰值储备 X% 立即清仓（0=关闭）" />
+              <input type="number" id="cfg_curve_burst_sell" style="width:55px;" title="内盘 3 秒内合计卖出 >= 峰值储备 X% 立即清仓（0=关闭）" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>每日止盈收工(BNB) / 每日亏损熔断(BNB)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" step="0.005" id="cfg_daily_tp" style="width:80px;" title="今日净赚满该BNB自动暂停开新仓(0=不限)" />
+              <input type="number" step="0.005" id="cfg_daily_sl" style="width:80px;" title="今日净亏达该BNB自动熔断停手(0=不限)" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Flap.sh -->
+        <div class="card" style="margin-bottom:0;background:var(--panel-alt);">
+          <div class="card-title">3. Flap.sh 内盘与 >80% 毕业策略</div>
+          <div class="form-row">
+            <label>启用 Flap.sh 总监听</label>
+            <input type="checkbox" id="cfg_flap_on" />
+          </div>
+          <div class="form-row">
+            <label>启用早期高动量狙击 / 启用 >80% 毕业狙击</label>
+            <div style="display:flex;gap:14px;">
+              <label><input type="checkbox" id="cfg_flap_early_on" /> 早期动量</label>
+              <label><input type="checkbox" id="cfg_flap_grad_on" /> 毕业狙击</label>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>早期进度区间 (如 0.04 ~ 0.38)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" step="0.01" id="cfg_flap_pmin" style="width:80px;" />
+              <input type="number" step="0.01" id="cfg_flap_pmax" style="width:80px;" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>窗口最小独立买家数 / 最小净流入 BNB</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" id="cfg_flap_buyers" style="width:80px;" />
+              <input type="number" step="0.05" id="cfg_flap_inflow" style="width:80px;" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>Flap 最低储备 BNB / 最短存活(秒) / 纯BNB</label>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input type="number" step="0.5" id="cfg_flap_min_res" style="width:62px;" title="内盘最低真实BNB储备门槛" />
+              <input type="number" step="5" id="cfg_flap_min_age" style="width:62px;" title="代币创建后至少存活多少秒才允许买入" />
+              <label style="white-space:nowrap;"><input type="checkbox" id="cfg_flap_pure_bnb" /> 纯BNB</label>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>毕业狙击触发进度 (默认 0.74 ~ 0.90)</label>
+            <input type="number" step="0.01" id="cfg_flap_grad_min" />
+          </div>
+          <div class="form-row">
+            <label>Flap 最高买卖税上限 (bps, 500=5%)</label>
+            <input type="number" step="100" id="cfg_flap_tax" />
+          </div>
+          <div class="form-row">
+            <label>强制要求 IPFS 社交链接 / 最低评分</label>
+            <div style="display:flex;gap:10px;align-items:center;">
+              <input type="checkbox" id="cfg_flap_soc" />
+              <input type="number" id="cfg_flap_score" style="width:90px;" />
+            </div>
+          </div>
+          <div style="border-top:1px solid var(--border);margin:12px 0 8px;padding-top:10px;font-weight:700;font-size:13px;color:#c084fc;">
+            3B. Four.meme 内盘监听与策略 (TokenManager2)
+          </div>
+          <div class="form-row">
+            <label>启用 Four.meme / 早期动量 / 毕业狙击</label>
+            <div style="display:flex;gap:12px;">
+              <label><input type="checkbox" id="cfg_fm_on" /> 总开关</label>
+              <label><input type="checkbox" id="cfg_fm_early_on" /> 早期动量</label>
+              <label><input type="checkbox" id="cfg_fm_grad_on" /> 毕业狙击</label>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>Four.meme 最低进度 / 最低储备 BNB / 纯BNB</label>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input type="number" step="0.01" id="cfg_fm_pmin" style="width:65px;" title="Four.meme 触发进度 (默认 0.15 ≈ 3.6 BNB)" />
+              <input type="number" step="0.5" id="cfg_fm_min_res" style="width:65px;" title="最低真实 BNB 储备门槛" />
+              <label style="white-space:nowrap;"><input type="checkbox" id="cfg_fm_pure_bnb" /> 纯BNB</label>
+            </div>
+          </div>
+          <div style="border-top:1px solid var(--border);margin:12px 0 8px;padding-top:10px;font-weight:700;font-size:13px;color:var(--amber);">
+            3C. 追高热度吃 30~50% 策略 (方案 A 内盘真龙 + 方案 B 外盘热榜)
+          </div>
+          <div class="form-row">
+            <label>追热开关 (内盘真龙 / 外盘BSC热榜)</label>
+            <div style="display:flex;gap:12px;">
+              <label><input type="checkbox" id="cfg_hot_on" /> 总开关</label>
+              <label><input type="checkbox" id="cfg_hot_inner_on" /> 方案A内盘</label>
+              <label><input type="checkbox" id="cfg_hot_outer_on" /> 方案B外盘</label>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>追热专属止盈止损 (TP1% / TP2% / 硬止损%)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" step="1" id="cfg_hot_tp1" style="width:62px;" title="TP1先卖50%锁利%" />
+              <input type="number" step="5" id="cfg_hot_tp2" style="width:62px;" title="TP2全部清仓%" />
+              <input type="number" step="1" id="cfg_hot_sl" style="width:62px;" title="硬止损%(负数)" />
+            </div>
+          </div>
+        </div>
+
+        <!-- PancakeSwap & RPC -->
+        <div class="card" style="margin-bottom:0;background:var(--panel-alt);">
+          <div class="card-title">4. PancakeSwap 新池风控 & Telegram 通知</div>
+          <div class="form-row">
+            <label>启用 Pancake 新池 / 屏蔽刚毕业接飞刀</label>
+            <div style="display:flex;gap:14px;">
+              <label><input type="checkbox" id="cfg_pcs_on" /> 启用监控</label>
+              <label><input type="checkbox" id="cfg_pcs_skip_grad" /> 禁追刚毕业池</label>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>最低池子BNB / LP锁池(%) / 池内币占比(%)</label>
+            <div style="display:flex;gap:5px;">
+              <input type="number" step="1" id="cfg_pcs_liq" style="width:55px;" />
+              <input type="number" step="5" id="cfg_pcs_lpburn" style="width:55px;" title="Pancake V2野生池最低LP销毁/锁仓百分比" />
+              <input type="number" step="5" id="cfg_pcs_poolshare" style="width:55px;" title="池内代币占流通总量最低百分比(防外部老鼠仓/空投砸盘)" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>实测最高买税 / 卖税上限 (bps, 800=8%)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" step="50" id="cfg_pcs_btax" style="width:80px;" />
+              <input type="number" step="50" id="cfg_pcs_stax" style="width:80px;" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>拦截增发合约 / 拦截黑名单合约</label>
+            <div style="display:flex;gap:14px;">
+              <label><input type="checkbox" id="cfg_pcs_mint" /> 禁增发</label>
+              <label><input type="checkbox" id="cfg_pcs_bl" /> 禁黑名单</label>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>Pancake 最低安全评分 (0-100)</label>
+            <input type="number" id="cfg_pcs_score" />
+          </div>
+          <div class="form-row">
+            <label>Telegram 推送开关 / Bot Token / Chat ID</label>
+            <input type="checkbox" id="cfg_tg_on" />
+          </div>
+          <div class="form-row">
+            <input type="text" id="cfg_tg_token" placeholder="Telegram Bot Token" style="flex:1;" />
+            <input type="text" id="cfg_tg_chat" placeholder="Chat ID" style="width:130px;" />
+          </div>
+        </div>
+      </div>
+
+      <!-- RPC Failover Pool Telemetry -->
+      <div class="card" style="margin-top:16px;margin-bottom:0;background:var(--panel-alt);">
+        <div class="card-title">
+          <span>5. 内置多节点 RPC 故障切换池实时状态（单节点超时 >1.8s 或 429 限流时 0ms 自动切换最快节点）</span>
+        </div>
+        <div class="form-row" style="margin-bottom:12px;">
+          <label>首选自定义高速 HTTP RPC（可选，如 QuickNode/Alchemy，自动排在节点池最前）</label>
+          <input type="text" id="cfg_primary_rpc" placeholder="https://..." style="flex:1;max-width:460px;" />
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>RPC 节点地址</th>
+                <th>健康状态</th>
+                <th>实测延迟</th>
+                <th>最新区块</th>
+                <th>成功请求 / 故障切换次数</th>
+              </tr>
+            </thead>
+            <tbody id="rpcNodesBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: Live Logs -->
+  <section class="tab-pane" id="tab-logs">
+    <div class="card">
+      <div class="card-title">
+        <span>后端实时运行日志流 (SSE)</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="text" id="logFilter" placeholder="关键词过滤 (如 Flap / BUY / REJECT)..." style="width:240px;" oninput="renderLogs()" />
+          <label style="font-size:12px;color:var(--muted);"><input type="checkbox" id="autoScrollLog" checked /> 自动滚动</label>
+          <button class="btn btn-outline btn-xs" onclick="clearLogs()">清空日志</button>
+        </div>
+      </div>
+      <div class="log-console" id="logConsole"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+let fullConfig = null;
+let enginePaused = false;
+let logBuffer = [];
+let logStream = null;
+
+function showToast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? 'var(--red)' : 'var(--accent)';
+  el.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3500);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    document.getElementById('loginModal').style.display = 'flex';
+    throw new Error('需要解锁密码');
+  }
+  if (!res.ok) {
+    throw new Error(data.error || ('请求失败: ' + res.status));
+  }
+  return data;
+}
+
+async function doLogin() {
+  const password = document.getElementById('loginPwd').value;
+  try {
+    await api('/api/login', { method: 'POST', body: JSON.stringify({ password }) });
+    document.getElementById('loginModal').style.display = 'none';
+    document.getElementById('loginErr').textContent = '';
+    initApp();
+  } catch (e) {
+    document.getElementById('loginErr').textContent = e.message;
+  }
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tab-' + name).classList.add('active');
+  if (name === 'settings') loadConfig();
+  if (name === 'journal') loadJournal();
+}
+
+const STAGE_CN = { FLAP_FILTER: '内盘质量过滤', ANTI_BUNDLE: '防捆绑', RISK_REJECT: '风控拒绝', SKIP: '通过但未买', HOT_FILTER: '追热过滤', NEAR_MISS: '差一点达标' };
+const VERDICT_CN = {
+  MISSED_PUMP: '<span class="neg-red">错过拉盘</span>',
+  AVOIDED_DUMP: '<span class="pos-green">躲过下跌</span>',
+  FLAT: '<span style="color:var(--muted);">横盘</span>'
+};
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function pct(v) { return (v * 100).toFixed(0) + '%'; }
+
+async function loadJournal() {
+  const daySel = document.getElementById('journalDay');
+  const stage = document.getElementById('journalStage').value;
+  const day = daySel.value || '';
+  try {
+    const r = await api('/api/journal?day=' + encodeURIComponent(day) + '&stage=' + encodeURIComponent(stage));
+    const days = r.days && r.days.length ? r.days : [r.day];
+    if (!days.includes(r.day)) days.unshift(r.day);
+    daySel.innerHTML = days.map(d => `<option value="${d}" ${d === r.day ? 'selected' : ''}>${d}</option>`).join('');
+
+    const sb = document.getElementById('journalStatsBody');
+    if (!r.stats || !r.stats.length) {
+      sb.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:28px;">${r.available ? '当天暂无拦截记录' : '日志模块未启用'}</td></tr>`;
+    } else {
+      sb.innerHTML = r.stats.map(s => {
+        const warn = s.tracked >= 3 && s.missed_pump > s.avoided_dump;
+        return `<tr${warn ? ' style="background:rgba(246,70,93,0.08);"' : ''}>
+          <td>${STAGE_CN[s.stage] || escHtml(s.stage)}</td>
+          <td style="font-family:monospace;">${escHtml(s.code)}${warn ? ' ⚠️' : ''}</td>
+          <td>${s.count}</td>
+          <td>${s.tokens || '-'}</td>
+          <td>${s.tracked || '-'}</td>
+          <td class="${s.missed_pump ? 'neg-red' : ''}">${s.tracked ? s.missed_pump : '-'}</td>
+          <td class="${s.avoided_dump ? 'pos-green' : ''}">${s.tracked ? s.avoided_dump : '-'}</td>
+          <td>${s.tracked ? s.flat : '-'}</td>
+          <td>${s.tracked ? s.graduated : '-'}</td>
+          <td>${s.tracked ? ((s.avg_peak_delta >= 0 ? '+' : '') + (s.avg_peak_delta * 100).toFixed(1) + ' 个百分点') : '-'}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    const rb = document.getElementById('journalRecentBody');
+    if (!r.recent || !r.recent.length) {
+      rb.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:28px;">暂无数据</td></tr>`;
+    } else {
+      rb.innerHTML = r.recent.map(x => {
+        const o = x.outcome;
+        const isCurve = x.platform === 'FLAP' || x.platform === 'FOURMEME';
+        const gmgn = `https://gmgn.ai/bsc/token/${x.token}`;
+        return `<tr>
+          <td>${fmtTime(x.time)}</td>
+          <td><a href="${gmgn}" target="_blank" rel="noopener">${escHtml(x.symbol || shortAddr(x.token))}</a></td>
+          <td>${escHtml(x.platform)}</td>
+          <td>${STAGE_CN[x.stage] || escHtml(x.stage)}</td>
+          <td style="max-width:420px;white-space:normal;font-size:12px;">${escHtml(x.detail)}</td>
+          <td>${isCurve && x.progress ? pct(x.progress) : (x.liq_bnb ? x.liq_bnb.toFixed(2) + ' BNB' : '-')}</td>
+          <td>${o ? (pct(o.peak_progress) + ' / ' + pct(o.final_progress) + (o.graduated ? ' 🎓' : '')) : (isCurve ? '<span style="color:var(--muted);">等待回看</span>' : '-')}</td>
+          <td>${x.verdict ? VERDICT_CN[x.verdict] : '-'}</td>
+        </tr>`;
+      }).join('');
+    }
+  } catch (e) {
+    showToast('加载拦截复盘失败: ' + e.message, true);
+  }
+}
+
+function shortAddr(a) {
+  if (!a || a.length < 12) return a || '-';
+  return a.slice(0, 6) + '...' + a.slice(-4);
+}
+
+function copyCA(text, ev) {
+  if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(() => showToast('已复制合约地址: ' + shortAddr(text)));
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try { document.execCommand('copy'); showToast('已复制合约地址: ' + shortAddr(text)); } catch (_) {}
+  document.body.removeChild(ta);
+}
+
+function tokenCellHTML(symbol, token) {
+  const gmgn = `https://gmgn.ai/bsc/token/${token}`;
+  return `<div style="display:flex;flex-direction:column;gap:2px;">
+    <div style="display:flex;align-items:center;gap:6px;">
+      <a href="${gmgn}" target="_blank" rel="noopener" title="点击打开 GMGN 查看实时 K 线" style="color:var(--text);font-weight:700;display:inline-flex;align-items:center;gap:4px;">
+        <span>${symbol || '-'}</span>
+        <span style="font-size:11px;padding:1px 5px;border-radius:4px;background:rgba(14,203,129,0.16);color:var(--green);border:1px solid rgba(14,203,129,0.35);">📈K线</span>
+      </a>
+    </div>
+    <div style="display:flex;align-items:center;gap:6px;font-size:11px;">
+      <a href="${gmgn}" target="_blank" rel="noopener" title="跳转 GMGN K线 (${token})" style="color:var(--muted);">${shortAddr(token)} ↗</a>
+      <span style="cursor:pointer;color:var(--accent);" title="复制合约地址" onclick="copyCA('${token}', event)">📋复制</span>
+    </div>
+  </div>`;
+}
+
+function fmtTime(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  return d.toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function holdDuration(iso) {
+  const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (sec < 60) return sec + '秒';
+  if (sec < 3600) return Math.floor(sec / 60) + '分' + (sec % 60) + '秒';
+  return Math.floor(sec / 3600) + '小时' + Math.floor((sec % 3600) / 60) + '分';
+}
+
+async function refreshOverview() {
+  try {
+    const d = await api('/api/overview');
+    enginePaused = !!d.engine_paused;
+
+    const dot = document.getElementById('engineDot');
+    const tBtn = document.getElementById('toggleEngineBtn');
+    if (enginePaused) {
+      dot.classList.add('paused');
+      tBtn.textContent = '恢复自动监控开仓';
+      tBtn.className = 'btn btn-primary';
+    } else {
+      dot.classList.remove('paused');
+      tBtn.textContent = '暂停自动开新仓';
+      tBtn.className = 'btn btn-outline';
+    }
+
+    const mb = document.getElementById('modeBadge');
+    if (d.wallet.dry_run) {
+      mb.textContent = '严苛仿真盘 STRICT-SIM (下区块+扣Gas+防变脸)';
+      mb.className = 'pill badge-dry';
+    } else {
+      mb.textContent = '实盘交易 LIVE';
+      mb.className = 'pill badge-live';
+    }
+
+    document.getElementById('headBlock').textContent = d.head_block || '--';
+    if (d.rpc_pool) {
+      const rp = d.rpc_pool;
+      document.getElementById('rpcPoolBadge').innerHTML = `RPC池: <strong class="pos-green">${rp.healthy_nodes}/${rp.total_nodes}</strong> (${rp.best_latency_ms || '--'}ms)`;
+      const rb = document.getElementById('rpcNodesBody');
+      if (rb && rp.nodes) {
+        rb.innerHTML = rp.nodes.map((n, idx) => `<tr>
+          <td>${idx === 0 ? '⚡ ' : ''}${n.url}</td>
+          <td>${n.healthy ? '<span class="tag tag-pass">在线优选</span>' : (n.in_cooldown ? '<span class="tag badge-dry">限流冷却中</span>' : '<span class="tag tag-reject">离线/落后</span>')}</td>
+          <td><strong>${n.latency_ms} ms</strong></td>
+          <td>${n.head_block || '-'}</td>
+          <td>${n.success_count} / <span style="color:${n.fail_count>0?'var(--amber)':'var(--muted)'}">${n.fail_count}</span></td>
+        </tr>`).join('');
+      }
+    }
+    document.getElementById('walletAddr').textContent = d.wallet.has_private_key ? shortAddr(d.wallet.wallet_address) : '未配私钥';
+    document.getElementById('walletBal').textContent = (d.wallet.balance_bnb || 0).toFixed(4);
+
+    const st = d.portfolio.stats;
+    const bnbPrice = d.bnb_price_usdt || 540;
+    const fmtU = (bnb) => `${bnb >= 0 ? '+' : '-'}$${Math.abs(bnb * bnbPrice).toFixed(2)}U`;
+
+    document.getElementById('kpiOpen').textContent = `${st.open_count} / ${st.max_open_positions}`;
+    const uEl = document.getElementById('kpiUnrealized');
+    uEl.textContent = `${st.unrealized_net_bnb >= 0 ? '+' : ''}${st.unrealized_net_bnb.toFixed(4)} BNB (${fmtU(st.unrealized_net_bnb)})`;
+    uEl.className = st.unrealized_net_bnb >= 0 ? 'pos-green' : 'neg-red';
+
+    const todayVal = st.today_realized_bnb || 0;
+    const tEl = document.getElementById('kpiToday');
+    tEl.textContent = `${todayVal >= 0 ? '+' : ''}${todayVal.toFixed(4)} BNB (${fmtU(todayVal)})`;
+    tEl.className = 'kpi-val ' + (todayVal >= 0 ? 'pos-green' : 'neg-red');
+
+    let circuitTxt = `目标 +$${((st.daily_target_bnb||0)*bnbPrice).toFixed(0)}U | 熔断 -$${((st.daily_max_loss_bnb||0)*bnbPrice).toFixed(0)}U | 总净利 ${fmtU(st.realized_net_bnb)}`;
+    if (st.daily_circuit_state === 'DAILY_TP_REACHED') {
+      circuitTxt = `🎉 今日止盈已达标自动收工！(${circuitTxt})`;
+    } else if (st.daily_circuit_state === 'DAILY_SL_TRIGGERED') {
+      circuitTxt = `🛡️ 今日回撤熔断保护中！(${circuitTxt})`;
+    }
+    document.getElementById('kpiDailyRule').textContent = circuitTxt;
+
+    document.getElementById('kpiWinRate').textContent = `${st.win_rate_pct.toFixed(1)}%`;
+    document.getElementById('kpiClosedSub').textContent = `盈利 ${st.win_count} 笔 / 共平仓 ${st.closed_count} 笔`;
+
+    document.getElementById('kpiSignals').textContent = d.signal_stats.total;
+    document.getElementById('kpiSignalsSub').textContent = `通过买入: ${d.signal_stats.passed} | 风控拦截: ${d.signal_stats.rejected}`;
+    document.getElementById('lastRefreshTxt').textContent = '最后同步: ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+
+    renderOpenPositions(d.portfolio.open_positions || []);
+    renderRadar(d.recent_signals || []);
+    renderTrades(d.portfolio.recent_trades || []);
+  } catch (e) {
+    // quiet on background poll
+  }
+}
+
+function renderOpenPositions(list) {
+  const tbody = document.getElementById('openPosBody');
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:28px;">暂无活跃持仓，正在实时监听 Flap.sh 与 PancakeSwap 新币信号...</td></tr>';
+    return;
+  }
+  tbody.innerHTML = list.map(p => {
+    const pnlCls = p.last_pnl_pct >= 0 ? 'pos-green' : 'neg-red';
+    const platCls = p.platform === 'FLAP' ? 'tag-flap' : (p.platform === 'FOURMEME' ? 'tag-fm' : 'tag-pcs');
+    const gmgn = `https://gmgn.ai/bsc/token/${p.token}`;
+    const flapUrl = `https://flap.sh/bnb/${p.token}`;
+    const fmUrl = `https://four.meme/token/${p.token}`;
+    const scan = `https://bscscan.com/token/${p.token}`;
+    return `<tr>
+      <td>${tokenCellHTML(p.symbol, p.token)}</td>
+      <td><span class="tag ${platCls}">${p.platform}</span><br/><span style="font-size:11px;color:var(--muted);">${p.strategy}</span></td>
+      <td>${p.dry_run ? '<span class="tag badge-dry">模拟</span>' : '<span class="tag badge-live">实盘</span>'}</td>
+      <td>${p.initial_cost_bnb.toFixed(4)}</td>
+      <td>${p.realized_bnb.toFixed(4)}</td>
+      <td>${p.last_value_bnb.toFixed(4)} BNB</td>
+      <td class="${pnlCls}" style="font-weight:700;">${p.last_pnl_pct >= 0 ? '+' : ''}${p.last_pnl_pct.toFixed(2)}%</td>
+      <td class="pos-green">+${p.peak_pnl_pct.toFixed(1)}%</td>
+      <td>${p.tp1_done ? '✅ 已出本' : (p.tp0_done ? '🔒 TP0 已锁利' : '⏳ 待触发')}</td>
+      <td>${holdDuration(p.entry_time)}</td>
+      <td>
+        <a class="btn btn-outline btn-xs" href="${gmgn}" target="_blank" rel="noopener" style="color:var(--green);border-color:rgba(14,203,129,0.4);text-decoration:none;">📈 GMGN K线</a>
+        ${p.platform === 'FLAP' ? `<a href="${flapUrl}" target="_blank" rel="noopener" style="margin-left:6px;">Flap</a>` : ''}
+        ${p.platform === 'FOURMEME' ? `<a href="${fmUrl}" target="_blank" rel="noopener" style="margin-left:6px;">Four</a>` : ''}
+        <a href="${scan}" target="_blank" rel="noopener" style="margin-left:6px;">Scan</a>
+      </td>
+      <td>
+        <div style="display:flex;gap:5px;">
+          <button class="btn btn-outline btn-xs" onclick="sellPos('${p.id}', 0.5, false)">卖50%</button>
+          <button class="btn btn-primary btn-xs" onclick="sellPos('${p.id}', 1.0, false)">全平</button>
+          <button class="btn btn-red btn-xs" onclick="sellPos('${p.id}', 1.0, true)">强平</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function renderRadar(items) {
+  const tbody = document.getElementById('radarBody');
+  if (!items.length) {
+    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:28px;">等待新区块信号触发...</td></tr>';
+    return;
+  }
+  tbody.innerHTML = items.map(it => {
+    const s = it.signal || {};
+    const r = it.report || {};
+    const platCls = s.platform === 'FLAP' ? 'tag-flap' : (s.platform === 'FOURMEME' ? 'tag-fm' : 'tag-pcs');
+    const actCls = it.action === 'BOUGHT' ? 'tag-pass' : 'tag-reject';
+    const metric = (s.platform === 'FLAP' || s.platform === 'FOURMEME')
+      ? `进度 ${(s.flap_progress * 100).toFixed(1)}% (${(r.liquidity_bnb || 0).toFixed(2)} BNB)`
+      : `池子 ${(r.liquidity_bnb || 0).toFixed(2)} BNB`;
+    const reason = it.action === 'BOUGHT' ? '风控通过已买入' : (r.reject_reason || it.action);
+    return `<tr>
+      <td>${fmtTime(it.timestamp)}</td>
+      <td>${tokenCellHTML(s.symbol, s.token)}</td>
+      <td><span class="tag ${platCls}">${s.platform}</span> <span style="font-size:11px;color:var(--muted);">${s.strategy}</span></td>
+      <td>${metric}</td>
+      <td>${((r.buy_tax_bps || 0)/100).toFixed(1)}% / ${((r.sell_tax_bps || 0)/100).toFixed(1)}%</td>
+      <td><strong>${r.score || 0}</strong></td>
+      <td><span class="tag ${actCls}">${it.action}</span> <span style="font-size:12px;color:var(--muted);">${reason}</span></td>
+      <td>${r.eval_latency_ms || 0}ms</td>
+      <td>
+        <div style="display:flex;gap:5px;">
+          <a class="btn btn-outline btn-xs" href="https://gmgn.ai/bsc/token/${s.token}" target="_blank" rel="noopener" style="color:var(--green);text-decoration:none;">📈 K线</a>
+          <button class="btn btn-outline btn-xs" onclick="quickFillInspect('${s.token}')">体检/买</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function renderTrades(list) {
+  const tbody = document.getElementById('tradesBody');
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:28px;">暂无历史成交记录</td></tr>';
+    return;
+  }
+  tbody.innerHTML = list.map(t => {
+    const isBuy = t.side === 'BUY';
+    const sideBadge = isBuy ? '<span class="tag tag-pass">买入 BUY</span>' : '<span class="tag tag-pcs">卖出 SELL</span>';
+    const txCell = t.tx_hash && !t.tx_hash.startsWith('0xdryrun') && !t.tx_hash.startsWith('0xstrict') && !t.tx_hash.startsWith('0xrugged')
+      ? `<a href="https://bscscan.com/tx/${t.tx_hash}" target="_blank">${shortAddr(t.tx_hash)}</a>`
+      : `<span style="color:var(--muted);font-size:11px;">${t.tx_hash || '-'}</span>`;
+    const pnlTxt = isBuy ? '-' : `<span class="${t.pnl_pct >= 0 ? 'pos-green' : 'neg-red'}">${t.pnl_pct >= 0 ? '+' : ''}${t.pnl_pct.toFixed(1)}%</span>`;
+    return `<tr>
+      <td>${fmtTime(t.timestamp)}</td>
+      <td>${sideBadge}</td>
+      <td>${t.dry_run ? '模拟' : '实盘'}</td>
+      <td>${tokenCellHTML(t.symbol, t.token)}</td>
+      <td>${t.platform}</td>
+      <td>${t.amount_bnb.toFixed(4)} BNB</td>
+      <td>${t.reason || '-'}</td>
+      <td>${pnlTxt}</td>
+      <td>${txCell}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function toggleEngine() {
+  try {
+    const res = await api('/api/engine/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ paused: !enginePaused })
+    });
+    enginePaused = res.engine_paused;
+    showToast(enginePaused ? '已暂停自动开新仓（存量持仓止盈止损继续运行）' : '已恢复自动监控开仓');
+    refreshOverview();
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+function quickFillInspect(token) {
+  document.querySelector('.tab-btn').click();
+  document.getElementById('manualToken').value = token;
+  inspectManualToken();
+}
+
+async function inspectManualToken() {
+  const token = document.getElementById('manualToken').value.trim();
+  const platform = document.getElementById('manualPlatform').value;
+  if (!token) return showToast('请先输入代币合约地址', true);
+
+  const btn = document.getElementById('btnInspect');
+  btn.disabled = true;
+  btn.textContent = '链上模拟检测中...';
+  const box = document.getElementById('inspectBox');
+  box.style.display = 'block';
+  box.innerHTML = '<span style="color:var(--muted);">正在执行 eth_call stateOverride 原子买卖模拟与池子深度扫描...</span>';
+
+  try {
+    const d = await api('/api/inspect', {
+      method: 'POST',
+      body: JSON.stringify({ token, platform })
+    });
+    const s = d.signal;
+    const r = d.report;
+    const passBadge = r.passed
+      ? `<span class="tag tag-pass">安全通过 (评分 ${r.score}/100)</span>`
+      : `<span class="tag tag-reject">风控警告: ${r.reject_reason || '未达标'} (评分 ${r.score}/100)</span>`;
+
+    box.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div>
+          <strong style="font-size:16px;">${s.symbol} (${s.name || ''})</strong>
+          <span class="tag tag-flap" style="margin-left:8px;">${s.platform}</span>
+          ${passBadge}
+        </div>
+        <div style="font-size:12px;">
+          <a href="https://gmgn.ai/bsc/token/${s.token}" target="_blank">GMGN K线</a> ·
+          <a href="https://flap.sh/bnb/${s.token}" target="_blank">Flap.sh</a> ·
+          <a href="https://bscscan.com/address/${s.token}" target="_blank">BscScan</a>
+        </div>
+      </div>
+      <div class="inspect-grid">
+        <div class="inspect-item"><span>能否正常买 / 卖</span><strong class="${r.can_buy && r.can_sell ? 'pos-green' : 'neg-red'}">${r.can_buy ? '可买 ✅' : '禁买 ❌'} / ${r.can_sell ? '可卖 ✅' : '貔貅禁卖 ❌'}</strong></div>
+        <div class="inspect-item"><span>实测买税 / 卖税</span><strong>${(r.buy_tax_bps/100).toFixed(2)}% / ${(r.sell_tax_bps/100).toFixed(2)}%</strong></div>
+        <div class="inspect-item"><span>池子储备 / 流动性</span><strong>${r.liquidity_bnb.toFixed(3)} BNB ${s.platform==='FLAP' ? `(进度 ${(s.flap_progress*100).toFixed(1)}%)` : ''}</strong></div>
+        <div class="inspect-item"><span>买卖 Gas 消耗</span><strong>${r.buy_gas || '-'} / ${r.sell_gas || '-'}</strong></div>
+        <div class="inspect-item"><span>LP 锁池 / 池内代币占比</span><strong>${r.lp_burned_pct.toFixed(1)}% / ${(r.pool_token_share_pct||0).toFixed(1)}%</strong></div>
+        <div class="inspect-item"><span>预估可买数量 (${d.buy_bnb} BNB)</span><strong>${(d.quoted_tokens || 0).toFixed(2)} ${s.symbol} (${r.eval_latency_ms}ms)</strong></div>
+      </div>
+      ${(r.warnings && r.warnings.length) ? `<div style="margin-top:8px;font-size:12px;color:#fbbf24;">⚠️ 提示: ${r.warnings.join(' | ')}</div>` : ''}
+    `;
+  } catch (e) {
+    box.innerHTML = `<span class="neg-red">检测失败: ${e.message}</span>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '立即风控体检';
+  }
+}
+
+async function buyManualToken() {
+  const token = document.getElementById('manualToken').value.trim();
+  const platform = document.getElementById('manualPlatform').value;
+  const amount_bnb = parseFloat(document.getElementById('manualBuyBNB').value) || 0.03;
+  if (!token) return showToast('请先输入代币合约地址', true);
+
+  const btn = document.getElementById('btnManualBuy');
+  btn.disabled = true;
+  btn.textContent = '下单执行中...';
+  try {
+    const res = await api('/api/manual-buy', {
+      method: 'POST',
+      body: JSON.stringify({ token, platform, amount_bnb, force_override: false })
+    });
+    showToast(`成功买入 ${res.position.symbol} (${amount_bnb} BNB)，已自动开启止盈止损监控！`);
+    refreshOverview();
+  } catch (e) {
+    showToast(e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '立即买入并托管';
+  }
+}
+
+async function sellPos(position_id, ratio, emergency) {
+  const label = emergency ? '紧急无视滑点强平' : `卖出 ${ratio * 100}%`;
+  if (!confirm(`确认对该持仓执行【${label}】吗？`)) return;
+  try {
+    const res = await api('/api/positions/sell', {
+      method: 'POST',
+      body: JSON.stringify({ position_id, ratio, emergency })
+    });
+    showToast(`卖出成功！收回 ${res.bnb_received.toFixed(4)} BNB`);
+    refreshOverview();
+  } catch (e) {
+    showToast('卖出失败: ' + e.message, true);
+  }
+}
+
+async function resetDryRun() {
+  if (!confirm('确认清空所有模拟盘测试持仓与模拟交易记录吗？（实盘持仓不受影响）')) return;
+  try {
+    await api('/api/positions/reset-dryrun', { method: 'POST' });
+    showToast('已清空模拟盘记录');
+    refreshOverview();
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+async function loadConfig() {
+  try {
+    const c = await api('/api/config');
+    fullConfig = c;
+    document.getElementById('cfg_dry_run').checked = c.execution.dry_run;
+    document.getElementById('cfg_private_key').value = c.execution.private_key || '';
+    document.getElementById('cfg_buy_bnb').value = c.execution.buy_amount_bnb;
+    document.getElementById('cfg_slippage').value = c.execution.max_slippage_bps;
+    document.getElementById('cfg_gas_mult').value = c.execution.gas_price_multiplier;
+    document.getElementById('cfg_pre_approve').checked = c.execution.pre_approve;
+
+    document.getElementById('cfg_max_pos').value = c.position.max_open_positions;
+    document.getElementById('cfg_sym_cd').value = c.position.symbol_cooldown_minutes ?? 30;
+    document.getElementById('cfg_tp0_pct').value = c.position.tp0_pct;
+    document.getElementById('cfg_tp0_ratio').value = c.position.tp0_sell_ratio;
+    document.getElementById('cfg_tp1_pct').value = c.position.tp1_pct;
+    document.getElementById('cfg_tp1_ratio').value = c.position.tp1_sell_ratio;
+    document.getElementById('cfg_tp2_pct').value = c.position.tp2_pct;
+    document.getElementById('cfg_sl_pct').value = c.position.hard_stop_loss_pct;
+    document.getElementById('cfg_be_act').value = c.position.breakeven_activate_pct ?? 14;
+    document.getElementById('cfg_be_floor').value = c.position.breakeven_floor_pct ?? 2.5;
+    document.getElementById('cfg_trail_act').value = c.position.trailing_activate_pct;
+    document.getElementById('cfg_trail_dd').value = c.position.trailing_drawdown_pct;
+    document.getElementById('cfg_hold_min').value = c.position.max_hold_minutes;
+    document.getElementById('cfg_hard_hold_min').value = c.position.hard_max_hold_minutes ?? 20;
+    document.getElementById('cfg_lp_drop').value = c.position.emergency_lp_drop_pct;
+    document.getElementById('cfg_flap_drop').value = c.position.flap_reserve_drop_pct ?? 32;
+    document.getElementById('cfg_curve_single_sell').value = c.position.curve_single_sell_exit_pct ?? 15;
+    document.getElementById('cfg_curve_burst_sell').value = c.position.curve_burst_sell_exit_pct ?? 18;
+    document.getElementById('cfg_daily_tp').value = c.position.daily_take_profit_bnb ?? 0.048;
+    document.getElementById('cfg_daily_sl').value = c.position.daily_max_loss_bnb ?? 0.037;
+
+    document.getElementById('cfg_flap_on').checked = c.flap.enabled;
+    document.getElementById('cfg_flap_early_on').checked = c.flap.early_momentum.enabled;
+    document.getElementById('cfg_flap_grad_on').checked = c.flap.graduation_snipe.enabled;
+    document.getElementById('cfg_flap_pmin').value = c.flap.early_momentum.min_progress;
+    document.getElementById('cfg_flap_pmax').value = c.flap.early_momentum.max_progress;
+    document.getElementById('cfg_flap_buyers').value = c.flap.early_momentum.min_unique_buyers;
+    document.getElementById('cfg_flap_inflow').value = c.flap.early_momentum.min_net_inflow_bnb;
+    document.getElementById('cfg_flap_grad_min').value = c.flap.graduation_snipe.min_progress;
+    document.getElementById('cfg_flap_min_res').value = c.flap.risk.min_reserve_bnb ?? 3.5;
+    document.getElementById('cfg_flap_min_age').value = c.flap.early_momentum.min_token_age_seconds ?? 25;
+    document.getElementById('cfg_flap_pure_bnb').checked = c.flap.risk.pure_bnb_only !== false;
+    document.getElementById('cfg_flap_tax').value = c.flap.risk.max_sell_tax_bps;
+    document.getElementById('cfg_flap_soc').checked = c.flap.risk.require_socials;
+    document.getElementById('cfg_flap_score').value = c.flap.risk.min_score;
+
+    if (c.fourmeme) {
+      document.getElementById('cfg_fm_on').checked = c.fourmeme.enabled;
+      document.getElementById('cfg_fm_early_on').checked = c.fourmeme.early_momentum.enabled;
+      document.getElementById('cfg_fm_grad_on').checked = c.fourmeme.graduation_snipe.enabled;
+      document.getElementById('cfg_fm_pmin').value = c.fourmeme.early_momentum.min_progress;
+      document.getElementById('cfg_fm_min_res').value = c.fourmeme.risk.min_reserve_bnb ?? 3.0;
+      document.getElementById('cfg_fm_pure_bnb').checked = c.fourmeme.risk.pure_bnb_only !== false;
+    }
+    if (c.hot_chase) {
+      document.getElementById('cfg_hot_on').checked = c.hot_chase.enabled;
+      document.getElementById('cfg_hot_inner_on').checked = c.hot_chase.inner_leader.enabled;
+      document.getElementById('cfg_hot_outer_on').checked = c.hot_chase.outer_trend.enabled;
+      document.getElementById('cfg_hot_tp1').value = c.hot_chase.exit.tp1_pct;
+      document.getElementById('cfg_hot_tp2').value = c.hot_chase.exit.tp2_pct;
+      document.getElementById('cfg_hot_sl').value = c.hot_chase.exit.hard_stop_loss_pct;
+    }
+
+    document.getElementById('cfg_pcs_on').checked = c.pancake.enabled;
+    document.getElementById('cfg_pcs_skip_grad').checked = c.pancake.risk.skip_launchpad_graduated !== false;
+    document.getElementById('cfg_pcs_liq').value = c.pancake.risk.min_liquidity_bnb;
+    document.getElementById('cfg_pcs_lpburn').value = c.pancake.risk.min_lp_burned_pct ?? 85;
+    document.getElementById('cfg_pcs_poolshare').value = c.pancake.risk.min_pool_token_share_pct ?? 75;
+    document.getElementById('cfg_pcs_btax').value = c.pancake.risk.max_buy_tax_bps;
+    document.getElementById('cfg_pcs_stax').value = c.pancake.risk.max_sell_tax_bps;
+    document.getElementById('cfg_pcs_mint').checked = c.pancake.risk.reject_mintable;
+    document.getElementById('cfg_pcs_bl').checked = c.pancake.risk.reject_blacklist;
+    document.getElementById('cfg_pcs_score').value = c.pancake.risk.min_score;
+
+    document.getElementById('cfg_tg_on').checked = c.telegram.enabled;
+    document.getElementById('cfg_tg_token').value = c.telegram.bot_token || '';
+    document.getElementById('cfg_tg_chat').value = c.telegram.chat_id || '';
+    document.getElementById('cfg_primary_rpc').value = c.network.http_rpc || '';
+  } catch (e) {
+    showToast('读取配置失败: ' + e.message, true);
+  }
+}
+
+async function saveConfig() {
+  if (!fullConfig) await loadConfig();
+  const c = JSON.parse(JSON.stringify(fullConfig));
+
+  c.execution.dry_run = document.getElementById('cfg_dry_run').checked;
+  c.execution.private_key = document.getElementById('cfg_private_key').value.trim();
+  c.execution.buy_amount_bnb = parseFloat(document.getElementById('cfg_buy_bnb').value);
+  c.execution.max_slippage_bps = parseInt(document.getElementById('cfg_slippage').value, 10);
+  c.execution.gas_price_multiplier = parseFloat(document.getElementById('cfg_gas_mult').value);
+  c.execution.pre_approve = document.getElementById('cfg_pre_approve').checked;
+
+  c.position.max_open_positions = parseInt(document.getElementById('cfg_max_pos').value, 10);
+  c.position.symbol_cooldown_minutes = parseInt(document.getElementById('cfg_sym_cd').value, 10) || 0;
+  c.position.tp0_pct = parseFloat(document.getElementById('cfg_tp0_pct').value) || 0;
+  c.position.tp0_sell_ratio = parseFloat(document.getElementById('cfg_tp0_ratio').value) || 0;
+  c.position.tp1_pct = parseFloat(document.getElementById('cfg_tp1_pct').value);
+  c.position.tp1_sell_ratio = parseFloat(document.getElementById('cfg_tp1_ratio').value);
+  c.position.tp2_pct = parseFloat(document.getElementById('cfg_tp2_pct').value);
+  c.position.hard_stop_loss_pct = parseFloat(document.getElementById('cfg_sl_pct').value);
+  c.position.breakeven_activate_pct = parseFloat(document.getElementById('cfg_be_act').value) || 0;
+  c.position.breakeven_floor_pct = parseFloat(document.getElementById('cfg_be_floor').value) || 0;
+  c.position.trailing_activate_pct = parseFloat(document.getElementById('cfg_trail_act').value);
+  c.position.trailing_drawdown_pct = parseFloat(document.getElementById('cfg_trail_dd').value);
+  c.position.max_hold_minutes = parseInt(document.getElementById('cfg_hold_min').value, 10);
+  { const v = parseInt(document.getElementById('cfg_hard_hold_min').value, 10); c.position.hard_max_hold_minutes = isNaN(v) ? 20 : v; }
+  c.position.emergency_lp_drop_pct = parseFloat(document.getElementById('cfg_lp_drop').value);
+  c.position.flap_reserve_drop_pct = parseFloat(document.getElementById('cfg_flap_drop').value) || 32;
+  { const v = parseFloat(document.getElementById('cfg_curve_single_sell').value); c.position.curve_single_sell_exit_pct = isNaN(v) ? 15 : v; }
+  { const v = parseFloat(document.getElementById('cfg_curve_burst_sell').value); c.position.curve_burst_sell_exit_pct = isNaN(v) ? 18 : v; }
+  c.position.daily_take_profit_bnb = parseFloat(document.getElementById('cfg_daily_tp').value) || 0;
+  c.position.daily_max_loss_bnb = parseFloat(document.getElementById('cfg_daily_sl').value) || 0;
+
+  c.flap.enabled = document.getElementById('cfg_flap_on').checked;
+  c.flap.early_momentum.enabled = document.getElementById('cfg_flap_early_on').checked;
+  c.flap.graduation_snipe.enabled = document.getElementById('cfg_flap_grad_on').checked;
+  c.flap.early_momentum.min_progress = parseFloat(document.getElementById('cfg_flap_pmin').value);
+  c.flap.early_momentum.max_progress = parseFloat(document.getElementById('cfg_flap_pmax').value);
+  c.flap.early_momentum.min_unique_buyers = parseInt(document.getElementById('cfg_flap_buyers').value, 10);
+  c.flap.early_momentum.min_net_inflow_bnb = parseFloat(document.getElementById('cfg_flap_inflow').value);
+  c.flap.graduation_snipe.min_progress = parseFloat(document.getElementById('cfg_flap_grad_min').value);
+  c.flap.risk.min_reserve_bnb = parseFloat(document.getElementById('cfg_flap_min_res').value) || 0;
+  c.flap.early_momentum.min_token_age_seconds = parseInt(document.getElementById('cfg_flap_min_age').value, 10) || 0;
+  c.flap.risk.pure_bnb_only = document.getElementById('cfg_flap_pure_bnb').checked;
+  const ftax = parseInt(document.getElementById('cfg_flap_tax').value, 10);
+  c.flap.risk.max_buy_tax_bps = ftax;
+  c.flap.risk.max_sell_tax_bps = ftax;
+  c.flap.risk.require_socials = document.getElementById('cfg_flap_soc').checked;
+  c.flap.risk.min_score = parseInt(document.getElementById('cfg_flap_score').value, 10);
+
+  if (c.fourmeme) {
+    c.fourmeme.enabled = document.getElementById('cfg_fm_on').checked;
+    c.fourmeme.early_momentum.enabled = document.getElementById('cfg_fm_early_on').checked;
+    c.fourmeme.graduation_snipe.enabled = document.getElementById('cfg_fm_grad_on').checked;
+    c.fourmeme.early_momentum.min_progress = parseFloat(document.getElementById('cfg_fm_pmin').value) || 0.15;
+    c.fourmeme.risk.min_reserve_bnb = parseFloat(document.getElementById('cfg_fm_min_res').value) || 3.0;
+    c.fourmeme.risk.pure_bnb_only = document.getElementById('cfg_fm_pure_bnb').checked;
+  }
+  if (c.hot_chase) {
+    c.hot_chase.enabled = document.getElementById('cfg_hot_on').checked;
+    c.hot_chase.inner_leader.enabled = document.getElementById('cfg_hot_inner_on').checked;
+    c.hot_chase.outer_trend.enabled = document.getElementById('cfg_hot_outer_on').checked;
+    c.hot_chase.exit.tp1_pct = parseFloat(document.getElementById('cfg_hot_tp1').value) || 25;
+    c.hot_chase.exit.tp2_pct = parseFloat(document.getElementById('cfg_hot_tp2').value) || 45;
+    c.hot_chase.exit.hard_stop_loss_pct = parseFloat(document.getElementById('cfg_hot_sl').value) || -12;
+  }
+
+  c.pancake.enabled = document.getElementById('cfg_pcs_on').checked;
+  c.pancake.risk.skip_launchpad_graduated = document.getElementById('cfg_pcs_skip_grad').checked;
+  c.pancake.risk.min_liquidity_bnb = parseFloat(document.getElementById('cfg_pcs_liq').value);
+  c.pancake.risk.min_lp_burned_pct = parseFloat(document.getElementById('cfg_pcs_lpburn').value) || 0;
+  c.pancake.risk.min_pool_token_share_pct = parseFloat(document.getElementById('cfg_pcs_poolshare').value) || 0;
+  c.pancake.risk.max_buy_tax_bps = parseInt(document.getElementById('cfg_pcs_btax').value, 10);
+  c.pancake.risk.max_sell_tax_bps = parseInt(document.getElementById('cfg_pcs_stax').value, 10);
+  c.pancake.risk.reject_mintable = document.getElementById('cfg_pcs_mint').checked;
+  c.pancake.risk.reject_blacklist = document.getElementById('cfg_pcs_bl').checked;
+  c.pancake.risk.min_score = parseInt(document.getElementById('cfg_pcs_score').value, 10);
+
+  c.telegram.enabled = document.getElementById('cfg_tg_on').checked;
+  c.telegram.bot_token = document.getElementById('cfg_tg_token').value.trim();
+  c.telegram.chat_id = document.getElementById('cfg_tg_chat').value.trim();
+  const prpc = document.getElementById('cfg_primary_rpc').value.trim();
+  if (prpc) c.network.http_rpc = prpc;
+
+  if (!c.execution.dry_run && !confirm('⚠️ 警告：你即将开启【实盘真金交易模式 (LIVE)】，机器人将使用热钱包真实 BNB 自动下单买卖！确认继续吗？')) {
+    return;
+  }
+
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify(c) });
+    showToast('配置已保存并热更新生效！');
+    await loadConfig();
+    refreshOverview();
+  } catch (e) {
+    showToast('保存失败: ' + e.message, true);
+  }
+}
+
+function startLogStream() {
+  if (logStream) logStream.close();
+  logStream = new EventSource('/api/logs/stream');
+  logStream.onmessage = (ev) => {
+    try {
+      const ln = JSON.parse(ev.data);
+      logBuffer.push(ln);
+      if (logBuffer.length > 350) logBuffer.shift();
+      renderLogs();
+    } catch (_) {}
+  };
+}
+
+function renderLogs() {
+  const kw = document.getElementById('logFilter').value.trim().toLowerCase();
+  const box = document.getElementById('logConsole');
+  const filtered = kw ? logBuffer.filter(l => l.toLowerCase().includes(kw)) : logBuffer;
+  box.innerHTML = filtered.map(l => {
+    let cls = 'log-line';
+    if (l.includes('[BUY ') || l.includes('[Risk-PASS]')) cls += ' buy';
+    else if (l.includes('[SELL ')) cls += ' sell';
+    else if (l.includes('ERROR') || l.includes('FATAL') || l.includes('WARN')) cls += ' err';
+    const esc = l.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    return `<div class="${cls}">${esc}</div>`;
+  }).join('');
+  if (document.getElementById('autoScrollLog').checked) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+async function clearLogs() {
+  logBuffer = [];
+  renderLogs();
+  await api('/api/logs/clear', { method: 'POST' }).catch(() => {});
+}
+
+async function initApp() {
+  const auth = await fetch('/api/auth-check').then(r => r.json()).catch(() => ({}));
+  if (auth.requires_password && !auth.authorized) {
+    document.getElementById('loginModal').style.display = 'flex';
+    return;
+  }
+  await refreshOverview();
+  startLogStream();
+  clearInterval(window._pollTimer);
+  window._pollTimer = setInterval(refreshOverview, 2000);
+}
+
+initApp();
+</script>
+</body>
+</html>

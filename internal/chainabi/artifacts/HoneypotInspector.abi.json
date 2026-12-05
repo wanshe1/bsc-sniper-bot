@@ -1,0 +1,198 @@
+[
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "router",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "wbnb",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "buyAmountWei",
+        "type": "uint256"
+      }
+    ],
+    "name": "inspectV2",
+    "outputs": [
+      {
+        "components": [
+          {
+            "internalType": "bool",
+            "name": "canBuy",
+            "type": "bool"
+          },
+          {
+            "internalType": "bool",
+            "name": "canSell",
+            "type": "bool"
+          },
+          {
+            "internalType": "uint256",
+            "name": "expectedBuyOut",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "actualBuyOut",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "expectedSellOut",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "actualSellOut",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "buyTaxBps",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "sellTaxBps",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "buyGasUsed",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "sellGasUsed",
+            "type": "uint256"
+          },
+          {
+            "internalType": "string",
+            "name": "failReason",
+            "type": "string"
+          }
+        ],
+        "internalType": "struct HoneypotInspector.SimResult",
+        "name": "res",
+        "type": "tuple"
+      }
+    ],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "smartRouter",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "quoterV2",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "wbnb",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "uint24",
+        "name": "fee",
+        "type": "uint24"
+      },
+      {
+        "internalType": "uint256",
+        "name": "buyAmountWei",
+        "type": "uint256"
+      }
+    ],
+    "name": "inspectV3",
+    "outputs": [
+      {
+        "components": [
+          {
+            "internalType": "bool",
+            "name": "canBuy",
+            "type": "bool"
+          },
+          {
+            "internalType": "bool",
+            "name": "canSell",
+            "type": "bool"
+          },
+          {
+            "internalType": "uint256",
+            "name": "expectedBuyOut",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "actualBuyOut",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "expectedSellOut",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "actualSellOut",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "buyTaxBps",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "sellTaxBps",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "buyGasUsed",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "sellGasUsed",
+            "type": "uint256"
+          },
+          {
+            "internalType": "string",
+            "name": "failReason",
+            "type": "string"
+          }
+        ],
+        "internalType": "struct HoneypotInspector.SimResult",
+        "name": "res",
+        "type": "tuple"
+      }
+    ],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "stateMutability": "payable",
+    "type": "receive"
+  }
+]
