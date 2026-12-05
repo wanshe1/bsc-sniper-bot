@@ -219,8 +219,13 @@ func (p *PancakeEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal)
 		return rep
 	}
 
-	if simRes.BuyTaxBps > cfg.MaxBuyTaxBps || simRes.SellTaxBps > cfg.MaxSellTaxBps {
-		rep.RejectReason = fmt.Sprintf("EXCESSIVE_TAX(buy=%dbps,sell=%dbps)", simRes.BuyTaxBps, simRes.SellTaxBps)
+	maxBuyTax, maxSellTax := effectiveTaxCaps(cfg.MaxBuyTaxBps, cfg.MaxSellTaxBps, sig.MaxTaxBps)
+	if simRes.BuyTaxBps > maxBuyTax || simRes.SellTaxBps > maxSellTax {
+		if sig.Strategy == types.StrategyHotTrending {
+			rep.RejectReason = fmt.Sprintf("HOT_EXCESSIVE_TAX(buy=%dbps,sell=%dbps > %d)", simRes.BuyTaxBps, simRes.SellTaxBps, maxSellTax)
+		} else {
+			rep.RejectReason = fmt.Sprintf("EXCESSIVE_TAX(buy=%dbps,sell=%dbps)", simRes.BuyTaxBps, simRes.SellTaxBps)
+		}
 		return rep
 	}
 
@@ -431,4 +436,17 @@ func (p *PancakeEvaluator) queryPoolTokenSharePct(ctx context.Context, token, po
 		r = 1.0
 	}
 	return r * 100.0
+}
+
+func effectiveTaxCaps(cfgBuy, cfgSell, sigCap uint64) (uint64, uint64) {
+	if sigCap == 0 {
+		return cfgBuy, cfgSell
+	}
+	if cfgBuy == 0 || sigCap < cfgBuy {
+		cfgBuy = sigCap
+	}
+	if cfgSell == 0 || sigCap < cfgSell {
+		cfgSell = sigCap
+	}
+	return cfgBuy, cfgSell
 }

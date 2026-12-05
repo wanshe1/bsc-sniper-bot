@@ -61,6 +61,7 @@ type TokenSignal struct {
 	NetInflowBNB    float64        `json:"net_inflow_bnb,omitempty"`
 	MaxBuyerShare   float64        `json:"max_buyer_share,omitempty"`
 	IsFlapGraduated bool           `json:"is_flap_graduated,omitempty"`
+	MaxTaxBps       uint64         `json:"max_tax_bps,omitempty"` // optional stricter per-side tax cap (bps) enforced by evaluator
 	DetectedBlock   uint64         `json:"detected_block"`
 	DetectedAt      time.Time      `json:"detected_at"`
 }

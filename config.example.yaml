@@ -144,8 +144,8 @@ hot_chase:
   outer_trend:
     enabled: true               # 重新开启测试（已接入 300 区块链上真实 BNB 资金流 + 单块砸盘农场校验）
     poll_seconds: 20            # 每 20 秒扫 GeckoTerminal BSC 热榜/新池异动（免费免 Key）
-    min_liquidity_usd: 18000    # 流动性 $18k~$500k，深度够、防一笔砸穿 -60%
-    max_liquidity_usd: 500000
+    min_liquidity_usd: 18000    # 流动性 $18k~$120k：深度够且过滤 PARTI 等无弹性大盘币
+    max_liquidity_usd: 120000
     min_pool_age_minutes: 3.0   # 跳过刚开池前 3 分钟乱砸阶段
     min_m5_buys: 20             # 5 分钟至少 20 笔买入
     min_m5_sells: 3             # 至少 3 笔卖出（先筛掉 0 卖单貔貅）
@@ -158,6 +158,7 @@ hot_chase:
     flow_lookback_blocks: 300        # 链上校验最近 300 区块(~2 分钟)真实 BNB 买卖金额
     max_flow_sell_buy_ratio: 0.70    # 卖出金额 > 买入金额 70% 拒单（笔数比会被刷量农场伪造）
     max_block_sell_reserve_pct: 4.0  # 单区块集中卖出 >= 储备 4% 拒单（刷量农场定期集中砸盘特征）
+    max_tax_bps: 100                 # 外盘短线追热严格限税 <=1%（拦截 3%/3% 高税毕业盘如雪球2027）
   exit:
     tp1_pct: 25.0               # 追热专属：涨 +25% 先卖 50% 锁利
     tp1_sell_ratio: 0.50

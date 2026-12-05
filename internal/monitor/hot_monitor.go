@@ -331,6 +331,11 @@ func (m *HotTrendingMonitor) scanEndpoint(ctx context.Context, url string, cfg c
 			isGrad = true
 		}
 
+		maxTaxBps := cfg.MaxTaxBps
+		if maxTaxBps == 0 {
+			maxTaxBps = 100
+		}
+
 		sig := &types.TokenSignal{
 			ID:              fmt.Sprintf("hot-%s-%d", tokenAddr.Hex()[:10], now.Unix()),
 			Platform:        platform,
@@ -344,6 +349,7 @@ func (m *HotTrendingMonitor) scanEndpoint(ctx context.Context, url string, cfg c
 			BuyCount:        buys,
 			SellCount:       sells,
 			IsFlapGraduated: isGrad,
+			MaxTaxBps:       maxTaxBps,
 			DetectedAt:      now,
 		}
 		log.Printf("[HotTrend] Candidate %s (%s | %s) liq=$%.0f vol5=$%.0f m5=%+.1f%% 1h=%+.1f%% B/S=%d/%d grad=%v -> Risk Eval",

@@ -217,6 +217,8 @@ type HotOuterTrendConfig struct {
 	FlowLookbackBlocks     int     `yaml:"flow_lookback_blocks" json:"flow_lookback_blocks"`
 	MaxFlowSellBuyRatio    float64 `yaml:"max_flow_sell_buy_ratio" json:"max_flow_sell_buy_ratio"`
 	MaxBlockSellReservePct float64 `yaml:"max_block_sell_reserve_pct" json:"max_block_sell_reserve_pct"`
+	// Strict per-side tax cap (bps) for short-term outer hot-chase scalps (blocks 3%/3% graduated tax tokens like 雪球2027)
+	MaxTaxBps uint64 `yaml:"max_tax_bps" json:"max_tax_bps"`
 }
 
 // HotExitConfig defines the fast +30%~50% scalp TP/SL profile dedicated to hot-chase positions.
@@ -445,7 +447,7 @@ func DefaultConfig() *Config {
 				Enabled:                true,
 				PollSeconds:            20,
 				MinLiquidityUSD:        18000,
-				MaxLiquidityUSD:        500000,
+				MaxLiquidityUSD:        120000,
 				MinPoolAgeMin:          3.0,
 				MinM5Buys:              20,
 				MinM5Sells:             3,
@@ -458,6 +460,7 @@ func DefaultConfig() *Config {
 				FlowLookbackBlocks:     300,
 				MaxFlowSellBuyRatio:    0.70,
 				MaxBlockSellReservePct: 4.0,
+				MaxTaxBps:              100,
 			},
 			Exit: HotExitConfig{
 				TP1Pct:               25.0,
