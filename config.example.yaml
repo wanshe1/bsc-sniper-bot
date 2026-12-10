@@ -142,7 +142,7 @@ hot_chase:
     max_creator_share: 0.15
     require_symbol_leader: true # 同名热点（如豆甜）只认储备遥遥领先的龙一
   outer_trend:
-    enabled: true               # 重新开启测试（已接入 300 区块链上真实 BNB 资金流 + 单块砸盘农场校验）
+    enabled: false              # 已停用：GeckoTerminal 热榜滞后，全历史 4 笔 1 胜 3 负 (-0.0182 BNB)，集中跑 4 个高胜率链上 WSS 策略
     poll_seconds: 20            # 每 20 秒扫 GeckoTerminal BSC 热榜/新池异动（免费免 Key）
     min_liquidity_usd: 18000    # 流动性 $18k~$120k：深度够且过滤 PARTI 等无弹性大盘币
     max_liquidity_usd: 120000

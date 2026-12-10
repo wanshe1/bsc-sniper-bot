@@ -444,7 +444,7 @@ func DefaultConfig() *Config {
 				RequireSymbolLeader: true,
 			},
 			OuterTrend: HotOuterTrendConfig{
-				Enabled:                true,
+				Enabled:                false,
 				PollSeconds:            20,
 				MinLiquidityUSD:        18000,
 				MaxLiquidityUSD:        120000,
