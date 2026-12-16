@@ -20,8 +20,8 @@ execution:
   dry_run: true
   private_key: ""
   buy_amount_bnb: 0.036
-  max_slippage_bps: 1200
-  gas_price_multiplier: 1.15
+  max_slippage_bps: 2200
+  gas_price_multiplier: 8.0
   max_gas_gwei: 5.0
   buy_gas_limit: 450000
   sell_gas_limit: 500000
@@ -107,7 +107,7 @@ fourmeme:
     min_score: 68
 
 pancake:
-  enabled: true
+  enabled: false                # 暂停：防 30 分钟隐蔽增发+定向拉黑延迟貔貅（DINAR/CATLIFE）
   enable_v2: true
   enable_v3: true
   risk:

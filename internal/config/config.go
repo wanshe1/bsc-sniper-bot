@@ -408,7 +408,7 @@ func DefaultConfig() *Config {
 			},
 		},
 		Pancake: PancakeConfig{
-			Enabled:  true,
+			Enabled:  false,
 			EnableV2: true,
 			EnableV3: true,
 			Risk: PancakeRiskConfig{

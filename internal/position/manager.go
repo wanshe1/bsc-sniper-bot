@@ -70,6 +70,8 @@ type Manager struct {
 	urgentEvalCh       chan common.Address
 	forceExit          map[common.Address]string // token -> reason (single whale sell on inner curve)
 	sellWin            map[common.Address][]sellTick
+	sellFailCount      map[string]int       // posID -> consecutive failed sell attempts (hard cap prevents infinite gas drain)
+	sellNextTryAt      map[string]time.Time // posID -> earliest next automatic sell attempt
 }
 
 type sellTick struct {
@@ -110,6 +112,8 @@ func NewManager(
 		urgentEvalCh:    make(chan common.Address, 32),
 		forceExit:       make(map[common.Address]string),
 		sellWin:         make(map[common.Address][]sellTick),
+		sellFailCount:   make(map[string]int),
+		sellNextTryAt:   make(map[string]time.Time),
 	}
 	m.loadPositions()
 	return m, nil
@@ -459,6 +463,9 @@ func (m *Manager) ManualSell(ctx context.Context, posID string, ratio float64, e
 	if emergency {
 		reason = "MANUAL_EMERGENCY_EXIT"
 	}
+	m.mu.Lock()
+	delete(m.sellNextTryAt, pos.ID)
+	m.mu.Unlock()
 	return m.executeExitWithResult(ctx, pos, sellAmt, closeAll, reason, emergency)
 }
 
@@ -641,8 +648,13 @@ func (m *Manager) evaluateAllOpen(ctx context.Context) {
 }
 
 func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
+	now := time.Now()
 	m.mu.RLock()
 	if pos.Status == types.PositionClosed || m.sellingIDs[pos.ID] {
+		m.mu.RUnlock()
+		return
+	}
+	if nextTry, ok := m.sellNextTryAt[pos.ID]; ok && now.Before(nextTry) {
 		m.mu.RUnlock()
 		return
 	}
@@ -686,6 +698,12 @@ func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
 			if refPool > 0 {
 				dropPct := ((refPool - curPoolBNB) / refPool) * 100.0
 				if dropPct >= cfg.EmergencyLPDropPct {
+					if curPoolBNB < 0.05 {
+						m.mu.Lock()
+						pos.LastValueBNB = 0
+						pos.LastPnlPct = ((pos.RealizedBNB - pos.InitialCostBNB) / pos.InitialCostBNB) * 100.0
+						m.mu.Unlock()
+					}
 					_, _ = m.executeExitWithResult(ctx, pos, tokBal, true, fmt.Sprintf("EMERGENCY_LP_DROP(-%.1f%%)", dropPct), true)
 					return
 				}
@@ -889,7 +907,7 @@ func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
 	}
 
 	// 8. Max Hold Time Stop for stagnant positions
-	now := time.Now()
+	now = time.Now()
 	heldMins := now.Sub(pos.EntryTime).Minutes()
 	if cfg.MaxHoldMinutes > 0 && !tp1Done {
 		if heldMins >= float64(cfg.MaxHoldMinutes) && bagPnlPct < 15.0 {
@@ -910,6 +928,87 @@ func shouldHardTimeCap(entryTime time.Time, hardMaxMins int, now time.Time) bool
 		return false
 	}
 	return now.Sub(entryTime) >= time.Duration(hardMaxMins)*time.Minute
+}
+
+const maxAutoSellFailures = 3
+
+func sellRetryBackoff(failCount int) time.Duration {
+	switch failCount {
+	case 1:
+		return 5 * time.Second
+	case 2:
+		return 15 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
+// handleSellFailure enforces hard retry caps + exponential backoff so a honeypot, blacklisted wallet,
+// or drained pool can NEVER trigger an infinite reverted-sell gas drain loop (CATLIFE 2026-12-16).
+func (m *Manager) handleSellFailure(pos *types.Position, sellAmt *big.Int, reason string, err error) {
+	errMsg := err.Error()
+	low := strings.ToLower(errMsg)
+
+	// 1. Confirmed unsellable honeypot / blacklist / drained pool -> close immediately (0 gas wasted).
+	if strings.HasPrefix(errMsg, "HONEYPOT_TRAPPED") {
+		m.mu.Lock()
+		delete(m.sellFailCount, pos.ID)
+		delete(m.sellNextTryAt, pos.ID)
+		m.mu.Unlock()
+		m.recordHoneypotRugLoss(pos, sellAmt, errMsg)
+		log.Printf("[Position] Auto-closed unsellable position %s (%s): %v", pos.Symbol, reason, err)
+		return
+	}
+
+	// 2. Tokens already gone on-chain -> close cleanly.
+	if strings.Contains(low, "on-chain token balance is already 0") {
+		m.mu.Lock()
+		delete(m.sellFailCount, pos.ID)
+		delete(m.sellNextTryAt, pos.ID)
+		m.mu.Unlock()
+		m.markClosed(pos, "ZERO_ONCHAIN_BALANCE")
+		log.Printf("[Position] Auto-closed %s: on-chain token balance is already 0", pos.Symbol)
+		return
+	}
+
+	// 3. Out of BNB gas -> back off 5m instead of spamming RPCs every 750ms.
+	if strings.Contains(low, "insufficient funds") {
+		m.mu.Lock()
+		if m.sellNextTryAt == nil {
+			m.sellNextTryAt = make(map[string]time.Time)
+		}
+		m.sellNextTryAt[pos.ID] = time.Now().Add(5 * time.Minute)
+		m.mu.Unlock()
+		log.Printf("[CRITICAL] Sell paused 5m for %s (%s): wallet out of BNB gas (%v)", pos.Symbol, reason, err)
+		return
+	}
+
+	// 4. General revert / failure -> exponential backoff and hard auto-close after maxAutoSellFailures.
+	m.mu.Lock()
+	if m.sellFailCount == nil {
+		m.sellFailCount = make(map[string]int)
+	}
+	if m.sellNextTryAt == nil {
+		m.sellNextTryAt = make(map[string]time.Time)
+	}
+	m.sellFailCount[pos.ID]++
+	fails := m.sellFailCount[pos.ID]
+	if fails >= maxAutoSellFailures {
+		delete(m.sellFailCount, pos.ID)
+		delete(m.sellNextTryAt, pos.ID)
+		m.mu.Unlock()
+		shortErr := errMsg
+		if len(shortErr) > 120 {
+			shortErr = shortErr[:120]
+		}
+		m.recordHoneypotRugLoss(pos, sellAmt, fmt.Sprintf("UNSELLABLE_AUTO_CLOSE(%d fails: %s)", fails, shortErr))
+		log.Printf("[Position] Hard-closed %s after %d consecutive sell failures: %v", pos.Symbol, fails, err)
+		return
+	}
+	wait := sellRetryBackoff(fails)
+	m.sellNextTryAt[pos.ID] = time.Now().Add(wait)
+	m.mu.Unlock()
+	log.Printf("[Position] Sell failed for %s (%s) [attempt %d/%d, retry in %s]: %v", pos.Symbol, reason, fails, maxAutoSellFailures, wait, err)
 }
 
 func (m *Manager) executeExitWithResult(
@@ -944,12 +1043,14 @@ func (m *Manager) executeExitWithResult(
 
 	res, err := m.executor.ExecuteSell(sctx, &posCopy, sellAmt, emergency)
 	if err != nil {
-		if len(err.Error()) >= 16 && err.Error()[:16] == "HONEYPOT_TRAPPED" {
-			m.recordHoneypotRugLoss(pos, sellAmt, err.Error())
-		}
-		log.Printf("[Position] Sell failed for %s (%s): %v", pos.Symbol, reason, err)
+		m.handleSellFailure(pos, sellAmt, reason, err)
 		return nil, err
 	}
+
+	m.mu.Lock()
+	delete(m.sellFailCount, pos.ID)
+	delete(m.sellNextTryAt, pos.ID)
+	m.mu.Unlock()
 
 	now := time.Now()
 	m.mu.Lock()

@@ -1,11 +1,14 @@
 package position
 
 import (
+	"errors"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
 
 	"bsc-sniper-bot/internal/config"
+	"bsc-sniper-bot/internal/notify"
 	"bsc-sniper-bot/internal/types"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -20,6 +23,9 @@ func newTestManager(cfg config.PositionConfig, pos *types.Position) *Manager {
 		urgentEvalCh:   make(chan common.Address, 32),
 		forceExit:      make(map[common.Address]string),
 		sellWin:        make(map[common.Address][]sellTick),
+		sellFailCount:  make(map[string]int),
+		sellNextTryAt:  make(map[string]time.Time),
+		notifier:       notify.New(config.TelegramConfig{}),
 	}
 }
 
@@ -79,5 +85,53 @@ func TestHardTimeCapAndPrincipalRecovery(t *testing.T) {
 	recovered := cfg.TP0SellRatio*(1+cfg.TP0Pct/100.0) + (1-cfg.TP0SellRatio)*cfg.TP1SellRatio*(1+cfg.TP1Pct/100.0)
 	if recovered < 1.05 {
 		t.Fatalf("TP0+TP1 recovered only %.3f of cost, want >= 1.05", recovered)
+	}
+}
+
+func TestSellFailureAutoCloseAndBackoff(t *testing.T) {
+	token := common.HexToAddress("0x92697ef6dad07c9f82ec4e2864e84901e9feac17")
+	pos := &types.Position{
+		ID:             "catlife-test",
+		Token:          token,
+		Symbol:         "CATLIFE",
+		Platform:       types.PlatformPancakeV2,
+		Status:         types.PositionOpen,
+		InitialCostBNB: 0.03,
+	}
+	pos.SetTokenBalance(big.NewInt(1000))
+	m := newTestManager(config.PositionConfig{}, pos)
+	m.dataDir = t.TempDir()
+
+	// 1st failure -> backoff 5s, stays OPEN
+	m.handleSellFailure(pos, big.NewInt(1000), "TIME_STOP", errors.New("SELL_SIM_REVERTED(execution reverted)"))
+	if pos.Status != types.PositionOpen {
+		t.Fatalf("expected OPEN after 1st failure, got %s", pos.Status)
+	}
+	if m.sellFailCount[pos.ID] != 1 || m.sellNextTryAt[pos.ID].IsZero() {
+		t.Fatalf("expected failCount=1 and backoff set")
+	}
+
+	// 2nd failure -> backoff 15s, stays OPEN
+	m.handleSellFailure(pos, big.NewInt(1000), "TIME_STOP", errors.New("SELL_SIM_REVERTED(execution reverted)"))
+	if pos.Status != types.PositionOpen || m.sellFailCount[pos.ID] != 2 {
+		t.Fatalf("expected OPEN + failCount=2 after 2nd failure")
+	}
+
+	// 3rd failure -> auto-closed permanently so infinite gas drain is impossible
+	m.handleSellFailure(pos, big.NewInt(1000), "TIME_STOP", errors.New("SELL_SIM_REVERTED(execution reverted)"))
+	if pos.Status != types.PositionClosed {
+		t.Fatalf("expected CLOSED after 3rd failure, got %s", pos.Status)
+	}
+	if !strings.HasPrefix(pos.CloseReason, "UNSELLABLE_AUTO_CLOSE(3 fails:") {
+		t.Fatalf("unexpected close reason: %q", pos.CloseReason)
+	}
+
+	// Immediate HONEYPOT_TRAPPED closes on attempt #1
+	pos2 := &types.Position{ID: "hp-test", Token: token, Symbol: "HP", Status: types.PositionOpen, InitialCostBNB: 0.03}
+	pos2.SetTokenBalance(big.NewInt(1000))
+	m.positions[pos2.ID] = pos2
+	m.handleSellFailure(pos2, big.NewInt(1000), "EMERGENCY_LP_DROP", errors.New("HONEYPOT_TRAPPED(live sell pre-sim reverted)"))
+	if pos2.Status != types.PositionClosed {
+		t.Fatalf("expected immediate close on HONEYPOT_TRAPPED, got %s", pos2.Status)
 	}
 }

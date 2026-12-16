@@ -751,6 +751,24 @@ func (e *Executor) ExecuteSell(
 		return nil, fmt.Errorf("pack sell tx: %w", err)
 	}
 
+	// Mandatory zero-gas pre-broadcast simulation from our REAL wallet address.
+	// Catches delayed honeypots, selective wallet blacklists (e.g. CATLIFE), and drained pools
+	// BEFORE broadcasting on-chain so we NEVER burn gas on guaranteed reverts.
+	simCtx, simCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+	_, simErr := e.httpClient.CallContract(simCtx, ethereum.CallMsg{
+		From: walletAddr,
+		To:   &toAddr,
+		Gas:  cfg.SellGasLimit,
+		Data: calldata,
+	}, nil)
+	simCancel()
+	if simErr != nil && isEVMRevertError(simErr) {
+		if emergency || minBNBOut.Sign() == 0 {
+			return nil, fmt.Errorf("HONEYPOT_TRAPPED(live sell pre-sim reverted with 0 slippage: %v)", simErr)
+		}
+		return nil, fmt.Errorf("SELL_SIM_REVERTED(%v)", simErr)
+	}
+
 	txHash, receipt, err := e.sendAndConfirm(ctx, toAddr, big.NewInt(0), calldata, cfg.SellGasLimit, true)
 	if err != nil {
 		return nil, err
@@ -802,6 +820,17 @@ func (e *Executor) EnsureAllowance(ctx context.Context, token, spender common.Ad
 	appData, err := chainabi.ERC20ABI.Pack("approve", spender, maxUint)
 	if err != nil {
 		return err
+	}
+	simCtx, simCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	_, appSimErr := e.httpClient.CallContract(simCtx, ethereum.CallMsg{
+		From: walletAddr,
+		To:   &token,
+		Gas:  100000,
+		Data: appData,
+	}, nil)
+	simCancel()
+	if appSimErr != nil && isEVMRevertError(appSimErr) {
+		return fmt.Errorf("HONEYPOT_TRAPPED(approve pre-sim reverted: %v)", appSimErr)
 	}
 	txHash, receipt, err := e.sendAndConfirm(ctx, token, big.NewInt(0), appData, 100000, false)
 	if err != nil {
@@ -902,6 +931,7 @@ func (e *Executor) sendAndConfirm(
 	for {
 		select {
 		case <-waitCtx.Done():
+			e.resetNonce()
 			return txHash.Hex(), nil, fmt.Errorf("timeout waiting receipt for %s", txHash.Hex())
 		case <-ticker.C:
 			rec, err := e.httpClient.TransactionReceipt(waitCtx, txHash)
@@ -984,4 +1014,26 @@ func applySlippage(amount *big.Int, slippageBps uint64) *big.Int {
 	}
 	out := new(big.Int).Mul(amount, big.NewInt(int64(10000-slippageBps)))
 	return out.Div(out, big.NewInt(10000))
+}
+
+func isEVMRevertError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"execution reverted",
+		"revert",
+		"transfer_from_failed",
+		"insufficient_output",
+		"insufficient_liquidity",
+		"pancake:",
+		"invalid opcode",
+		"arithmetic",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
