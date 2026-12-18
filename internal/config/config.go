@@ -98,6 +98,10 @@ type ExecutionConfig struct {
 	BuyGasLimit        uint64  `yaml:"buy_gas_limit" json:"buy_gas_limit"`
 	SellGasLimit       uint64  `yaml:"sell_gas_limit" json:"sell_gas_limit"`
 	PreApprove         bool    `yaml:"pre_approve" json:"pre_approve"`
+	// Global persistent live-tx safety caps enforced directly inside Executor.sendAndConfirm (0 falls back to safe defaults).
+	MaxDailyGasBNB     float64 `yaml:"max_daily_gas_bnb" json:"max_daily_gas_bnb"`
+	MaxConsecReverts   int     `yaml:"max_consec_reverts" json:"max_consec_reverts"`
+	MaxLiveTxPerMinute int     `yaml:"max_live_tx_per_minute" json:"max_live_tx_per_minute"`
 }
 
 type FlapConfig struct {
@@ -322,6 +326,9 @@ func DefaultConfig() *Config {
 			BuyGasLimit:        450000,
 			SellGasLimit:       500000,
 			PreApprove:         true,
+			MaxDailyGasBNB:     0.005,
+			MaxConsecReverts:   3,
+			MaxLiveTxPerMinute: 6,
 		},
 		Flap: FlapConfig{
 			Enabled: true,

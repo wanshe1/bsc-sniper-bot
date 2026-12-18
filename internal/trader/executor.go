@@ -90,6 +90,8 @@ type Executor struct {
 	nonceMu   sync.Mutex
 	nextNonce uint64
 	nonceInit bool
+
+	guard *txGuard
 }
 
 func NewExecutor(
@@ -104,11 +106,35 @@ func NewExecutor(
 		antiMevClients: antiMevClients,
 		pancakeEval:    pancakeEval,
 		chainID:        big.NewInt(chainID),
+		guard:          newTxGuard(""),
 	}
 	if err := ex.UpdateConfig(cfg); err != nil {
 		return nil, err
 	}
 	return ex, nil
+}
+
+// SetGuardDataDir attaches persistent storage for the global gas/revert circuit breaker (tx_guard.json).
+func (e *Executor) SetGuardDataDir(dir string) {
+	if e.guard != nil {
+		e.guard.SetDataDir(dir)
+	}
+}
+
+func (e *Executor) GuardStatus() TxGuardStatus {
+	e.cfgMu.RLock()
+	cfg := e.cfg
+	e.cfgMu.RUnlock()
+	if e.guard == nil {
+		return TxGuardStatus{}
+	}
+	return e.guard.Status(time.Now(), cfg.MaxDailyGasBNB, cfg.MaxConsecReverts, cfg.MaxLiveTxPerMinute)
+}
+
+func (e *Executor) ResetGuard(resetDailyGas bool) {
+	if e.guard != nil {
+		e.guard.Reset(resetDailyGas)
+	}
 }
 
 func (e *Executor) UpdateConfig(cfg config.ExecutionConfig) error {
@@ -142,6 +168,9 @@ func (e *Executor) UpdateConfig(cfg config.ExecutionConfig) error {
 
 	if addr != prevAddr {
 		e.resetNonce()
+		if prevAddr != (common.Address{}) && addr != (common.Address{}) && e.guard != nil {
+			e.guard.Reset(true)
+		}
 	}
 	if pk != nil {
 		log.Printf("[Executor] Config active: wallet=%s dry_run=%v(strict) buy=%.4f BNB", addr.Hex(), cfg.DryRun, cfg.BuyAmountBNB)
@@ -541,6 +570,21 @@ func (e *Executor) ExecuteBuyCustom(ctx context.Context, sig *types.TokenSignal,
 		return nil, fmt.Errorf("pack buy tx: %w", err)
 	}
 
+	// Zero-gas pre-broadcast simulation from our REAL wallet address (catches already-graduated, paused,
+	// or over-slippage buys before wasting gas on an on-chain revert).
+	buySimCtx, buySimCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	_, buySimErr := e.httpClient.CallContract(buySimCtx, ethereum.CallMsg{
+		From:  walletAddr,
+		To:    &toAddr,
+		Gas:   cfg.BuyGasLimit,
+		Value: buyWei,
+		Data:  calldata,
+	}, nil)
+	buySimCancel()
+	if buySimErr != nil && isEVMRevertError(buySimErr) {
+		return nil, fmt.Errorf("BUY_SIM_REVERTED(%v)", buySimErr)
+	}
+
 	txHash, receipt, err := e.sendAndConfirm(ctx, toAddr, buyWei, calldata, cfg.BuyGasLimit, true)
 	if err != nil {
 		return nil, err
@@ -865,6 +909,23 @@ func (e *Executor) sendAndConfirm(
 		return "", nil, err
 	}
 
+	reservedGasBNB := chainabi.WeiToBNB(new(big.Int).Mul(gasPrice, new(big.Int).SetUint64(gasLimit)))
+	if e.guard != nil {
+		if gErr := e.guard.Reserve(time.Now(), reservedGasBNB, cfg.MaxDailyGasBNB, cfg.MaxConsecReverts, cfg.MaxLiveTxPerMinute); gErr != nil {
+			log.Printf("[CRITICAL] [TxGuard] Blocked live broadcast to %s: %v", to.Hex()[:10], gErr)
+			return "", nil, gErr
+		}
+	}
+	broadcasted := false
+	gotReceipt := false
+	reverted := false
+	actualGasBNB := 0.0
+	defer func() {
+		if e.guard != nil {
+			e.guard.Settle(time.Now(), reservedGasBNB, actualGasBNB, broadcasted, gotReceipt, reverted, cfg.MaxConsecReverts)
+		}
+	}()
+
 	nonce, err := e.acquireNonce(ctx, walletAddr)
 	if err != nil {
 		return "", nil, err
@@ -922,6 +983,7 @@ func (e *Executor) sendAndConfirm(
 		}
 	}
 
+	broadcasted = true
 	txHash := signedTx.Hash()
 	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -936,6 +998,13 @@ func (e *Executor) sendAndConfirm(
 		case <-ticker.C:
 			rec, err := e.httpClient.TransactionReceipt(waitCtx, txHash)
 			if err == nil && rec != nil {
+				gotReceipt = true
+				reverted = rec.Status != ethtypes.ReceiptStatusSuccessful
+				effGP := rec.EffectiveGasPrice
+				if effGP == nil || effGP.Sign() <= 0 {
+					effGP = gasPrice
+				}
+				actualGasBNB = chainabi.WeiToBNB(new(big.Int).Mul(effGP, new(big.Int).SetUint64(rec.GasUsed)))
 				return txHash.Hex(), rec, nil
 			}
 		}

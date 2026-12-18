@@ -26,6 +26,9 @@ execution:
   buy_gas_limit: 450000
   sell_gas_limit: 500000
   pre_approve: true
+  max_daily_gas_bnb: 0.005      # 全局每日实盘 Gas 硬上限（含失败交易，持久化落盘，物理防止烧干钱包）
+  max_consec_reverts: 3         # 10 分钟内连续 3 笔链上回滚自动熔断全部实盘广播（单日累计 6 笔亦熔断）
+  max_live_tx_per_minute: 6     # 每分钟最多广播 6 笔实盘交易
 
 flap:
   enabled: true

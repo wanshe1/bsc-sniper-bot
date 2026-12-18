@@ -134,4 +134,49 @@ func TestSellFailureAutoCloseAndBackoff(t *testing.T) {
 	if pos2.Status != types.PositionClosed {
 		t.Fatalf("expected immediate close on HONEYPOT_TRAPPED, got %s", pos2.Status)
 	}
+
+	// Wrapped HONEYPOT_TRAPPED (e.g. from approve before sell) also closes immediately
+	pos3 := &types.Position{ID: "hp-wrap", Token: token, Symbol: "HPW", Status: types.PositionOpen, InitialCostBNB: 0.03}
+	pos3.SetTokenBalance(big.NewInt(1000))
+	m.positions[pos3.ID] = pos3
+	m.handleSellFailure(pos3, big.NewInt(1000), "TIME_STOP", errors.New("approve before sell: HONEYPOT_TRAPPED(approve pre-sim reverted)"))
+	if pos3.Status != types.PositionClosed {
+		t.Fatalf("expected immediate close on wrapped HONEYPOT_TRAPPED, got %s", pos3.Status)
+	}
+}
+
+func TestSellFailCountPersistenceAndTxGuardBackoff(t *testing.T) {
+	dir := t.TempDir()
+	token := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	pos := &types.Position{ID: "persist-1", Token: token, Symbol: "TST", Status: types.PositionOpen, InitialCostBNB: 0.02}
+	pos.SetTokenBalance(big.NewInt(1000))
+	m := newTestManager(config.PositionConfig{}, pos)
+	m.dataDir = dir
+
+	// TX_GUARD block must NOT increment sellFailCount or close position
+	m.handleSellFailure(pos, big.NewInt(1000), "TP1", errors.New("TX_GUARD_DAILY_GAS_CAP(spent=0.005)"))
+	if pos.Status != types.PositionOpen || m.sellFailCount[pos.ID] != 0 || pos.SellFailCount != 0 {
+		t.Fatalf("TX_GUARD should not count as sell failure or close position")
+	}
+
+	// 2 real failures saved to disk
+	m.handleSellFailure(pos, big.NewInt(1000), "TP1", errors.New("SELL_SIM_REVERTED(x)"))
+	m.handleSellFailure(pos, big.NewInt(1000), "TP1", errors.New("SELL_SIM_REVERTED(x)"))
+
+	// Simulate restart -> loadPositions must restore sellFailCount=2, so 1 more closes it
+	m2 := &Manager{
+		positions:     make(map[string]*types.Position),
+		sellFailCount: make(map[string]int),
+		sellNextTryAt: make(map[string]time.Time),
+		notifier:      notify.New(config.TelegramConfig{}),
+		dataDir:       dir,
+	}
+	m2.loadPositions()
+	if m2.sellFailCount["persist-1"] != 2 {
+		t.Fatalf("expected restored sellFailCount=2, got %d", m2.sellFailCount["persist-1"])
+	}
+	m2.handleSellFailure(m2.positions["persist-1"], big.NewInt(1000), "TP1", errors.New("SELL_SIM_REVERTED(x)"))
+	if m2.positions["persist-1"].Status != types.PositionClosed {
+		t.Fatalf("expected 3rd failure after restart to auto-close position")
+	}
 }

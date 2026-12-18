@@ -121,6 +121,7 @@ func main() {
 	}
 
 	notifier := notify.New(cfg.Telegram)
+	executor.SetGuardDataDir(cfg.Storage.DataDir)
 	if err := journal.Init(cfg.Storage.DataDir); err != nil {
 		log.Printf("[WARN] Reject journal disabled: %v", err)
 	}

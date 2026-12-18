@@ -950,10 +950,12 @@ func (m *Manager) handleSellFailure(pos *types.Position, sellAmt *big.Int, reaso
 	low := strings.ToLower(errMsg)
 
 	// 1. Confirmed unsellable honeypot / blacklist / drained pool -> close immediately (0 gas wasted).
-	if strings.HasPrefix(errMsg, "HONEYPOT_TRAPPED") {
+	// Use Contains so wrapped errors like "approve before sell: HONEYPOT_TRAPPED(...)" are also caught.
+	if strings.Contains(errMsg, "HONEYPOT_TRAPPED") {
 		m.mu.Lock()
 		delete(m.sellFailCount, pos.ID)
 		delete(m.sellNextTryAt, pos.ID)
+		pos.SellFailCount = 0
 		m.mu.Unlock()
 		m.recordHoneypotRugLoss(pos, sellAmt, errMsg)
 		log.Printf("[Position] Auto-closed unsellable position %s (%s): %v", pos.Symbol, reason, err)
@@ -965,9 +967,27 @@ func (m *Manager) handleSellFailure(pos *types.Position, sellAmt *big.Int, reaso
 		m.mu.Lock()
 		delete(m.sellFailCount, pos.ID)
 		delete(m.sellNextTryAt, pos.ID)
+		pos.SellFailCount = 0
 		m.mu.Unlock()
 		m.markClosed(pos, "ZERO_ONCHAIN_BALANCE")
 		log.Printf("[Position] Auto-closed %s: on-chain token balance is already 0", pos.Symbol)
+		return
+	}
+
+	// 2B. Blocked by global Executor TxGuard (daily gas cap / revert breaker / rate limit):
+	// back off without writing off the position as a honeypot.
+	if strings.Contains(errMsg, "TX_GUARD_") {
+		wait := 5 * time.Minute
+		if strings.Contains(errMsg, "TX_GUARD_RATE_LIMIT") {
+			wait = 1 * time.Minute
+		}
+		m.mu.Lock()
+		if m.sellNextTryAt == nil {
+			m.sellNextTryAt = make(map[string]time.Time)
+		}
+		m.sellNextTryAt[pos.ID] = time.Now().Add(wait)
+		m.mu.Unlock()
+		log.Printf("[CRITICAL] Sell paused %s for %s (%s): blocked by TxGuard (%v)", wait, pos.Symbol, reason, err)
 		return
 	}
 
@@ -983,7 +1003,7 @@ func (m *Manager) handleSellFailure(pos *types.Position, sellAmt *big.Int, reaso
 		return
 	}
 
-	// 4. General revert / failure -> exponential backoff and hard auto-close after maxAutoSellFailures.
+	// 4. General revert / failure -> exponential backoff, persist counter, and hard auto-close after maxAutoSellFailures.
 	m.mu.Lock()
 	if m.sellFailCount == nil {
 		m.sellFailCount = make(map[string]int)
@@ -993,6 +1013,7 @@ func (m *Manager) handleSellFailure(pos *types.Position, sellAmt *big.Int, reaso
 	}
 	m.sellFailCount[pos.ID]++
 	fails := m.sellFailCount[pos.ID]
+	pos.SellFailCount = fails
 	if fails >= maxAutoSellFailures {
 		delete(m.sellFailCount, pos.ID)
 		delete(m.sellNextTryAt, pos.ID)
@@ -1007,6 +1028,7 @@ func (m *Manager) handleSellFailure(pos *types.Position, sellAmt *big.Int, reaso
 	}
 	wait := sellRetryBackoff(fails)
 	m.sellNextTryAt[pos.ID] = time.Now().Add(wait)
+	m.savePositionsLocked()
 	m.mu.Unlock()
 	log.Printf("[Position] Sell failed for %s (%s) [attempt %d/%d, retry in %s]: %v", pos.Symbol, reason, fails, maxAutoSellFailures, wait, err)
 }
@@ -1050,6 +1072,7 @@ func (m *Manager) executeExitWithResult(
 	m.mu.Lock()
 	delete(m.sellFailCount, pos.ID)
 	delete(m.sellNextTryAt, pos.ID)
+	pos.SellFailCount = 0
 	m.mu.Unlock()
 
 	now := time.Now()
@@ -1236,6 +1259,9 @@ func (m *Manager) loadPositions() {
 		}
 		m.positions[p.ID] = p
 		if p.Status != types.PositionClosed {
+			if p.SellFailCount > 0 {
+				m.sellFailCount[p.ID] = p.SellFailCount
+			}
 			openLoaded++
 		}
 	}

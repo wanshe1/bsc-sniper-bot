@@ -132,6 +132,7 @@ type Position struct {
 	LastSimCheckUnix int64          `json:"last_sim_check_unix,omitempty"`
 	BuyTxHash        string         `json:"buy_tx_hash"`
 	LastSellTxHash   string         `json:"last_sell_tx_hash,omitempty"`
+	SellFailCount    int            `json:"sell_fail_count,omitempty"` // persisted so crash-restarts cannot reset retry cap
 	CloseReason      string         `json:"close_reason,omitempty"`
 	ClosedAt         *time.Time     `json:"closed_at,omitempty"`
 }

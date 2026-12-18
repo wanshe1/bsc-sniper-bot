@@ -120,6 +120,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/api/manual-buy", s.withAuth(s.handleManualBuy))
 	mux.HandleFunc("/api/positions/sell", s.withAuth(s.handleManualSell))
 	mux.HandleFunc("/api/positions/reset-dryrun", s.withAuth(s.handleResetDryRun))
+	mux.HandleFunc("/api/guard/reset", s.withAuth(s.handleGuardReset))
 	mux.HandleFunc("/api/config", s.withAuth(s.handleConfig))
 	mux.HandleFunc("/api/logs", s.withAuth(s.handleLogs))
 	mux.HandleFunc("/api/journal", s.withAuth(s.handleJournal))
@@ -307,6 +308,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"head_block":      bn,
 		"bnb_price_usdt":  bnbUSDT,
 		"wallet":          ws,
+		"tx_guard":        s.executor.GuardStatus(),
 		"rpc_pool":        poolSnap,
 		"default_buy_bnb": buyAmt,
 		"monitors": map[string]bool{
@@ -553,6 +555,22 @@ func (s *Server) handleManualSell(w http.ResponseWriter, r *http.Request) {
 		"ok":           true,
 		"bnb_received": res.BNBReceived,
 		"tx_hash":      res.TxHash,
+	})
+}
+
+func (s *Server) handleGuardReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ResetDailyGas bool `json:"reset_daily_gas"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.executor.ResetGuard(req.ResetDailyGas)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"tx_guard": s.executor.GuardStatus(),
 	})
 }
 
