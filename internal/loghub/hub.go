@@ -23,6 +23,9 @@ type Hub struct {
 	maxLogs     int
 	signals     []SignalFeedItem
 	maxSignals  int
+	totalSigs   int
+	passedSigs  int
+	rejectedSig int
 	subscribers map[chan string]struct{}
 }
 
@@ -95,6 +98,12 @@ func (h *Hub) PushSignalFeed(sig *types.TokenSignal, rep *types.RiskReport, acti
 		Action:    action,
 	}
 	h.mu.Lock()
+	h.totalSigs++
+	if action == "BOUGHT" {
+		h.passedSigs++
+	} else if action == "REJECTED" {
+		h.rejectedSig++
+	}
 	if len(h.signals) >= h.maxSignals {
 		copy(h.signals, h.signals[1:])
 		h.signals[len(h.signals)-1] = item
@@ -121,15 +130,7 @@ func (h *Hub) RecentSignals(limit int) []SignalFeedItem {
 func (h *Hub) SignalStats() (total, passed, rejected int) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	total = len(h.signals)
-	for _, s := range h.signals {
-		if s.Action == "BOUGHT" {
-			passed++
-		} else if s.Action == "REJECTED" {
-			rejected++
-		}
-	}
-	return
+	return h.totalSigs, h.passedSigs, h.rejectedSig
 }
 
 func (h *Hub) SubscribeLogs() chan string {

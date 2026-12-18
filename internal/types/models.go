@@ -164,6 +164,7 @@ type TradeRecord struct {
 	Token       common.Address `json:"token"`
 	Symbol      string         `json:"symbol"`
 	AmountBNB   float64        `json:"amount_bnb"`
+	GasBNB      float64        `json:"gas_bnb,omitempty"`
 	TokenAmount string         `json:"token_amount"`
 	TxHash      string         `json:"tx_hash"`
 	Reason      string         `json:"reason"`

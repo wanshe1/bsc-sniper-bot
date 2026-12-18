@@ -16,10 +16,10 @@ func TestTxGuardDailyGasCapAndRefund(t *testing.T) {
 	if err := g.Reserve(t0, 0.002, 0, 0, 0); err != nil {
 		t.Fatalf("reserve 1 failed: %v", err)
 	}
-	// Failed broadcast refunds reservation completely
+	// Failed broadcast refunds reservation AND rolls back DailyTxCount
 	g.Settle(t0.Add(time.Second), 0.002, 0, false, false, false, 0)
-	if st := g.Status(t0.Add(time.Second), 0, 0, 0); st.DailyGasSpentBNB != 0 {
-		t.Fatalf("expected 0 spent after failed broadcast refund, got %f", st.DailyGasSpentBNB)
+	if st := g.Status(t0.Add(time.Second), 0, 0, 0); st.DailyGasSpentBNB != 0 || st.DailyTxCount != 0 {
+		t.Fatalf("expected 0 spent and 0 tx count after failed broadcast refund, got spent=%f count=%d", st.DailyGasSpentBNB, st.DailyTxCount)
 	}
 
 	// 2. Confirmed tx settles to actual gas (0.003 actual vs 0.004 reserved)
@@ -110,5 +110,26 @@ func TestTxGuardConsecRevertsStickyAcrossRestartAndMidnight(t *testing.T) {
 	g2.Reset(false)
 	if err := g2.Reserve(nextDay.Add(time.Second), 0.0001, 0.05, 3, 10); err != nil {
 		t.Fatalf("expected reserve OK after reset, got %v", err)
+	}
+}
+
+func TestTxGuardCSTDayBoundaryAndOnTrip(t *testing.T) {
+	g := newTxGuard(t.TempDir())
+	var trippedReason string
+	g.SetOnTrip(func(r string) { trippedReason = r })
+	// 2026-12-18 15:59 UTC == 2026-12-18 23:59 CST (UTC+8)
+	tBefore := time.Date(2026, 12, 18, 15, 59, 0, 0, time.UTC)
+	if err := g.Reserve(tBefore, 0.001, 0.005, 1, 10); err != nil {
+		t.Fatalf("reserve failed: %v", err)
+	}
+	g.Settle(tBefore, 0.001, 0.001, true, true, true, 1)
+	if trippedReason == "" {
+		t.Fatal("expected onTrip callback to fire")
+	}
+	// 2 minutes later = 2026-12-19 00:01 CST -> DayKey rotates cleanly to 2026-12-19 while breaker stays sticky
+	tAfter := tBefore.Add(2 * time.Minute)
+	st := g.Status(tAfter, 0.005, 1, 10)
+	if st.DayKey != "2026-12-19" || st.DailyGasSpentBNB != 0 || !st.CircuitTripped {
+		t.Fatalf("unexpected CST rollover state: %+v", st)
 	}
 }

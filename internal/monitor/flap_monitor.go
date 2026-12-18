@@ -45,6 +45,7 @@ type flapTokenTracker struct {
 	trades           []tradeTick
 	earlyAttempts    int
 	lastEarlyAttempt time.Time
+	lastHotAttempt   time.Time
 	emittedHotLeader bool
 	emittedGrad80    bool
 	lastUpdated      time.Time
@@ -222,18 +223,22 @@ func NewFlapMonitor(
 }
 
 func (m *FlapMonitor) Start(ctx context.Context) {
-	if !m.cfg.Enabled {
-		log.Println("[FlapMonitor] Disabled in config")
-		return
-	}
-	go m.gcLoop(ctx)
-	go m.outcomeLoop(ctx)
-
-	if len(m.wssURLs) > 0 {
-		go m.runWSSWithFallback(ctx)
-	} else {
-		go m.runHTTPPoller(ctx)
-	}
+	go func() {
+		for !m.getConfig().Enabled {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+		}
+		go m.gcLoop(ctx)
+		go m.outcomeLoop(ctx)
+		if len(m.wssURLs) > 0 {
+			m.runWSSWithFallback(ctx)
+		} else {
+			m.runHTTPPoller(ctx)
+		}
+	}()
 }
 
 func (m *FlapMonitor) runWSSWithFallback(ctx context.Context) {
@@ -279,6 +284,7 @@ func (m *FlapMonitor) runWSSWithFallback(ctx context.Context) {
 		log.Printf("[FlapMonitor] Connected via WSS (%s -> %s)", targetWSS, chainabi.FlapPortalAddr.Hex())
 
 		lastLogAt := time.Now()
+		var lastHeartbeatBlk uint64
 		watchdog := time.NewTicker(45 * time.Second)
 		streamBroken := false
 		for !streamBroken {
@@ -289,12 +295,20 @@ func (m *FlapMonitor) runWSSWithFallback(ctx context.Context) {
 				wssClient.Close()
 				return
 			case <-watchdog.C:
-				if time.Since(lastLogAt) > 45*time.Second {
-					log.Printf("[FlapMonitor] Zombie WSS detected on %s (no events for 45s), forcing reconnect...", targetWSS)
-					watchdog.Stop()
-					sub.Unsubscribe()
-					wssClient.Close()
-					streamBroken = true
+				if time.Since(lastLogAt) > 90*time.Second {
+					hctx, hcancel := context.WithTimeout(ctx, 4*time.Second)
+					bn, herr := wssClient.BlockNumber(hctx)
+					hcancel()
+					if herr != nil || (lastHeartbeatBlk > 0 && bn <= lastHeartbeatBlk) || time.Since(lastLogAt) > 180*time.Second {
+						log.Printf("[FlapMonitor] Zombie/silent WSS detected on %s (err=%v, blk=%d, idle=%s), forcing reconnect...",
+							targetWSS, herr, bn, time.Since(lastLogAt).Truncate(time.Second))
+						watchdog.Stop()
+						sub.Unsubscribe()
+						wssClient.Close()
+						streamBroken = true
+					} else {
+						lastHeartbeatBlk = bn
+					}
 				}
 			case subErr := <-sub.Err():
 				log.Printf("[FlapMonitor] WSS %s dropped (%v), rotating node...", targetWSS, subErr)
@@ -331,28 +345,36 @@ func (m *FlapMonitor) runHTTPPoller(ctx context.Context) {
 				continue
 			}
 			from := lastBlock + 1
-			if head-from > 40 {
-				from = head - 40
+			if head-from > 160 {
+				log.Printf("[WARN] [FlapMonitor] HTTP poller lagging %d blocks, skipping to head-160", head-from)
+				from = head - 160
 			}
-			query := ethereum.FilterQuery{
-				FromBlock: new(big.Int).SetUint64(from),
-				ToBlock:   new(big.Int).SetUint64(head),
-				Addresses: []common.Address{chainabi.FlapPortalAddr},
-				Topics: [][]common.Hash{{
-					chainabi.TopicFlapTokenCreated,
-					chainabi.TopicFlapTokenBought,
-					chainabi.TopicFlapTokenSold,
-					chainabi.TopicFlapProgressChanged,
-					chainabi.TopicFlapLaunchedToDEX,
-				}},
-			}
-			logs, err := m.httpClient.FilterLogs(ctx, query)
-			if err != nil {
-				continue
-			}
-			lastBlock = head
-			for _, lg := range logs {
-				m.handleLog(ctx, lg)
+			for from <= head {
+				to := from + 39
+				if to > head {
+					to = head
+				}
+				query := ethereum.FilterQuery{
+					FromBlock: new(big.Int).SetUint64(from),
+					ToBlock:   new(big.Int).SetUint64(to),
+					Addresses: []common.Address{chainabi.FlapPortalAddr},
+					Topics: [][]common.Hash{{
+						chainabi.TopicFlapTokenCreated,
+						chainabi.TopicFlapTokenBought,
+						chainabi.TopicFlapTokenSold,
+						chainabi.TopicFlapProgressChanged,
+						chainabi.TopicFlapLaunchedToDEX,
+					}},
+				}
+				logs, err := m.httpClient.FilterLogs(ctx, query)
+				if err != nil {
+					break
+				}
+				lastBlock = to
+				for _, lg := range logs {
+					m.handleLog(ctx, lg)
+				}
+				from = to + 1
 			}
 		}
 	}
@@ -766,7 +788,7 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 			tr, hotCfg.InnerLeader, m.leaderReg,
 			types.PlatformFlap, types.StrategyFlapHotLeader, chainabi.FlapPortalAddr,
 			token, lg.BlockNumber, progress, progress*16.0,
-			recentBuy, recentSell, maxRecentSell, progressJump, now,
+			recentBuy, recentSell, maxRecentSell, progressJump, dustBuys, now,
 		)
 	}
 
@@ -836,6 +858,13 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 			}
 			return
 		}
+		if cand.sig.Strategy == types.StrategyFlapHotLeader {
+			m.mu.Lock()
+			if tr, ok := m.trackers[token]; ok {
+				tr.emittedHotLeader = true
+			}
+			m.mu.Unlock()
+		}
 		emitSig = cand.sig
 	}
 
@@ -884,7 +913,7 @@ func (m *FlapMonitor) earlyQualityReject(ctx context.Context, em config.FlapMome
 				c.sig.MaxBuyerShare = share
 				break
 			}
-			isC := b.addr != c.creator && m.isContract(ctx, b.addr)
+			isC := m.isContract(ctx, b.addr)
 			if isC {
 				if share > contractCap {
 					c.sig.MaxBuyerShare = share
@@ -926,7 +955,7 @@ func (m *FlapMonitor) earlyQualityReject(ctx context.Context, em config.FlapMome
 		if len(eoa) >= 3 {
 			break
 		}
-		if h.addr != c.creator && m.isContract(ctx, h.addr) {
+		if m.isContract(ctx, h.addr) {
 			continue
 		}
 		eoa = append(eoa, h)

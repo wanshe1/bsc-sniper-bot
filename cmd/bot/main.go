@@ -122,6 +122,9 @@ func main() {
 
 	notifier := notify.New(cfg.Telegram)
 	executor.SetGuardDataDir(cfg.Storage.DataDir)
+	executor.SetGuardAlertFunc(func(reason string) {
+		notifier.Send("🛡️ TxGuard 全局实盘熔断触发", fmt.Sprintf("所有实盘广播已自动拦截，直至人工重置: %s", reason))
+	})
 	if err := journal.Init(cfg.Storage.DataDir); err != nil {
 		log.Printf("[WARN] Reject journal disabled: %v", err)
 	}
@@ -311,8 +314,9 @@ func signalWorker(
 				hub.PushSignalFeed(sig, rep, "EXEC_ERR")
 				log.Printf("[Exec-ERROR] Buy failed for %s (%s): %v", sig.Symbol, sig.Token.Hex(), err)
 				journalDrop(sig, rep, journal.StageSkip, "EXEC_ERR("+err.Error()+")")
-				// Never chase a token 15s later at a much higher price after slippage/frontrun rejection.
-				if strings.Contains(err.Error(), "滑点") {
+				// Never chase a token 15s later at a much higher price after slippage/frontrun/revert rejection.
+				errMsg := err.Error()
+				if strings.Contains(errMsg, "滑点") || strings.Contains(errMsg, "BUY_SIM_REVERTED") || strings.Contains(errMsg, "buy tx reverted") {
 					markDone(sig)
 				}
 				continue

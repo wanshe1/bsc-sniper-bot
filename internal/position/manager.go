@@ -72,6 +72,7 @@ type Manager struct {
 	sellWin            map[common.Address][]sellTick
 	sellFailCount      map[string]int       // posID -> consecutive failed sell attempts (hard cap prevents infinite gas drain)
 	sellNextTryAt      map[string]time.Time // posID -> earliest next automatic sell attempt
+	lpDropCount        map[string]int       // posID -> consecutive confirmed low-LP reads
 }
 
 type sellTick struct {
@@ -114,6 +115,7 @@ func NewManager(
 		sellWin:         make(map[common.Address][]sellTick),
 		sellFailCount:   make(map[string]int),
 		sellNextTryAt:   make(map[string]time.Time),
+		lpDropCount:     make(map[string]int),
 	}
 	m.loadPositions()
 	return m, nil
@@ -293,7 +295,11 @@ func (m *Manager) TryReserveOpen(token common.Address, symbol string) (func(), b
 			if p.ClosedAt != nil && p.ClosedAt.In(cstZone).Format("2006-01-02") == todayKey {
 				todayRealized += (p.RealizedBNB - p.InitialCostBNB)
 			}
-			if normSym != "" && pSym == normSym && cooldownDur > 0 && time.Since(p.EntryTime) < cooldownDur {
+			refTime := p.EntryTime
+			if p.ClosedAt != nil {
+				refTime = *p.ClosedAt
+			}
+			if normSym != "" && pSym == normSym && cooldownDur > 0 && time.Since(refTime) < cooldownDur {
 				m.mu.Unlock()
 				return nil, false, fmt.Sprintf("COPYCAT_SYMBOL_COOLDOWN(%s)", symbol)
 			}
@@ -573,6 +579,8 @@ func (m *Manager) graduationListener(ctx context.Context) {
 				poolAddr = m.fourMemeEval.QueryPancakeV2Pair(pctx, ev.Token)
 				pcancel()
 			}
+			type gradAlert struct{ title, body string }
+			var alerts []gradAlert
 			m.mu.Lock()
 			for _, pos := range m.positions {
 				if pos.Status != types.PositionClosed && pos.Token == ev.Token {
@@ -584,15 +592,19 @@ func (m *Manager) graduationListener(ctx context.Context) {
 					pos.IsFlapGraduated = true
 					pos.InitialPoolBNB = chainabi.WeiToBNB(ev.ETHAmount)
 					pos.PeakPoolBNB = pos.InitialPoolBNB
+					delete(m.lpDropCount, pos.ID)
 					m.savePositionsLocked()
-					m.notifier.Send(
-						fmt.Sprintf("%s GRADUATED: %s", platName, pos.Symbol),
-						fmt.Sprintf("Token %s migrated to DEX pool %s (%.2f BNB seeded)",
+					alerts = append(alerts, gradAlert{
+						title: fmt.Sprintf("%s GRADUATED: %s", platName, pos.Symbol),
+						body: fmt.Sprintf("Token %s migrated to DEX pool %s (%.2f BNB seeded)",
 							pos.Token.Hex(), pos.Pool.Hex(), pos.InitialPoolBNB),
-					)
+					})
 				}
 			}
 			m.mu.Unlock()
+			for _, a := range alerts {
+				m.notifier.Send(a.title, a.body)
+			}
 		}
 	}
 }
@@ -643,7 +655,7 @@ func (m *Manager) evaluateAllOpen(ctx context.Context) {
 	m.mu.RUnlock()
 
 	for _, pos := range openList {
-		m.evaluatePosition(ctx, pos)
+		go m.evaluatePosition(ctx, pos)
 	}
 }
 
@@ -679,12 +691,12 @@ func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
 		return
 	}
 
-	// 1A. DEX Pool Liquidity Drop Check (tracks peak pool WBNB)
+	// 1A. DEX Pool Liquidity Drop Check (ignores RPC errors; requires 2 consecutive confirmed drops)
 	if pos.Pool != chainabi.ZeroAddr && cfg.EmergencyLPDropPct > 0 {
 		cctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-		curPoolBNB := m.pancakeEval.QueryPoolWBNB(cctx, pos.Pool)
+		curPoolBNB, lpErr := m.pancakeEval.QueryPoolWBNBChecked(cctx, pos.Pool)
 		cancel()
-		if curPoolBNB >= 0 {
+		if lpErr == nil {
 			m.mu.Lock()
 			if curPoolBNB > pos.PeakPoolBNB {
 				pos.PeakPoolBNB = curPoolBNB
@@ -693,20 +705,32 @@ func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
 			if pos.InitialPoolBNB > refPool {
 				refPool = pos.InitialPoolBNB
 			}
+			triggered := false
+			dropPct := 0.0
+			if refPool > 0 {
+				dropPct = ((refPool - curPoolBNB) / refPool) * 100.0
+				if dropPct >= cfg.EmergencyLPDropPct {
+					if m.lpDropCount == nil {
+						m.lpDropCount = make(map[string]int)
+					}
+					m.lpDropCount[pos.ID]++
+					if m.lpDropCount[pos.ID] >= 2 {
+						triggered = true
+						delete(m.lpDropCount, pos.ID)
+						if curPoolBNB < 0.05 {
+							pos.LastValueBNB = 0
+							pos.LastPnlPct = ((pos.RealizedBNB - pos.InitialCostBNB) / pos.InitialCostBNB) * 100.0
+						}
+					}
+				} else {
+					delete(m.lpDropCount, pos.ID)
+				}
+			}
 			m.mu.Unlock()
 
-			if refPool > 0 {
-				dropPct := ((refPool - curPoolBNB) / refPool) * 100.0
-				if dropPct >= cfg.EmergencyLPDropPct {
-					if curPoolBNB < 0.05 {
-						m.mu.Lock()
-						pos.LastValueBNB = 0
-						pos.LastPnlPct = ((pos.RealizedBNB - pos.InitialCostBNB) / pos.InitialCostBNB) * 100.0
-						m.mu.Unlock()
-					}
-					_, _ = m.executeExitWithResult(ctx, pos, tokBal, true, fmt.Sprintf("EMERGENCY_LP_DROP(-%.1f%%)", dropPct), true)
-					return
-				}
+			if triggered {
+				_, _ = m.executeExitWithResult(ctx, pos, tokBal, true, fmt.Sprintf("EMERGENCY_LP_DROP(-%.1f%%)", dropPct), true)
+				return
 			}
 		}
 	}
@@ -722,7 +746,9 @@ func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
 				pos.Platform = types.PlatformPancakeV2
 				pos.Pool = st.Pool
 				pos.IsFlapGraduated = true
+				pos.InitialPoolBNB = 0
 				pos.PeakPoolBNB = 0
+				delete(m.lpDropCount, pos.ID)
 				m.savePositionsLocked()
 				m.mu.Unlock()
 				log.Printf("[Position] %s auto-switched from Flap curve to graduated DEX pool %s", pos.Symbol, st.Pool.Hex())
@@ -765,7 +791,9 @@ func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
 					pos.Pool = pair
 				}
 				pos.IsFlapGraduated = true
+				pos.InitialPoolBNB = 0
 				pos.PeakPoolBNB = 0
+				delete(m.lpDropCount, pos.ID)
 				m.savePositionsLocked()
 				m.mu.Unlock()
 				log.Printf("[Position] %s auto-switched from Four.meme curve to graduated DEX pool %s", pos.Symbol, pair.Hex())
@@ -792,15 +820,30 @@ func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
 		}
 	}
 
-	// 2. Periodic live honeypot & dynamic sell-tax check (every 6s) on non-Flap/non-FourMeme PancakeSwap tokens
+	// 2. Periodic live honeypot, dynamic sell-tax & real-wallet blacklist pre-check (every 15s for real wallet)
 	nowUnix := time.Now().Unix()
 	if pos.Platform != types.PlatformFlap && pos.Platform != types.PlatformFourMeme && !pos.IsFlapGraduated && nowUnix-pos.LastSimCheckUnix >= 6 {
 		sctx, scancel := context.WithTimeout(ctx, 2200*time.Millisecond)
 		simRes, simErr := m.pancakeEval.QuickSimCheck(sctx, pos.Platform, pos.Token, pos.V3Fee)
 		scancel()
+		liveWarn := ""
+		if !pos.DryRun && nowUnix-pos.LastSimCheckUnix >= 12 {
+			pctx, pcancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+			if pErr := m.executor.PreCheckLiveSell(pctx, pos, tokBal); pErr != nil {
+				liveWarn = pErr.Error()
+			}
+			pcancel()
+		}
 		m.mu.Lock()
 		pos.LastSimCheckUnix = nowUnix
 		m.mu.Unlock()
+		if liveWarn != "" {
+			log.Printf("[WARN] Real-wallet sell pre-check reverted for %s: %s", pos.Symbol, liveWarn)
+			m.notifier.Send(
+				fmt.Sprintf("WALLET SELL PRE-CHECK WARN [%s]", pos.Symbol),
+				fmt.Sprintf("真实钱包零Gas卖出预检 revert（疑似定向黑名单/限制交易）: %s", liveWarn),
+			)
+		}
 		if simErr == nil && simRes != nil {
 			if !simRes.CanSell {
 				m.recordHoneypotRugLoss(pos, tokBal, fmt.Sprintf("DELAYED_HONEYPOT_RUG(%s)", simRes.FailReason))
@@ -1078,15 +1121,22 @@ func (m *Manager) executeExitWithResult(
 	now := time.Now()
 	m.mu.Lock()
 	pos.Platform = posCopy.Platform
+	pos.Pool = posCopy.Pool
+	pos.IsFlapGraduated = posCopy.IsFlapGraduated
 	pos.SellTaxBps = posCopy.SellTaxBps
+	soldAmt := sellAmt
+	if res.TokensSold != nil && res.TokensSold.Sign() > 0 {
+		soldAmt = res.TokensSold
+	}
 	curBal := pos.TokenBalance()
-	rem := new(big.Int).Sub(curBal, sellAmt)
+	rem := new(big.Int).Sub(curBal, soldAmt)
 	if closeAll || rem.Sign() <= 0 {
 		pos.SetTokenBalance(big.NewInt(0))
 		pos.RemainingCostBNB = 0
 		pos.Status = types.PositionClosed
 		pos.CloseReason = reason
 		pos.ClosedAt = &now
+		m.cleanupClosedLocked(pos)
 	} else {
 		// Proportionally reduce cost basis of the remaining tokens so post-TP1 trailing stop isn't diluted
 		fRem := new(big.Float).SetInt(rem)
@@ -1099,7 +1149,7 @@ func (m *Manager) executeExitWithResult(
 		pos.SetTokenBalance(rem)
 		if strings.HasPrefix(reason, "TP0_") {
 			pos.TP0Done = true
-		} else {
+		} else if strings.HasPrefix(reason, "TP1_") {
 			pos.TP1Done = true
 		}
 		pos.Status = types.PositionPartialTP
@@ -1126,7 +1176,8 @@ func (m *Manager) executeExitWithResult(
 		Token:       pos.Token,
 		Symbol:      pos.Symbol,
 		AmountBNB:   res.BNBReceived,
-		TokenAmount: sellAmt.String(),
+		GasBNB:      res.GasBNB,
+		TokenAmount: soldAmt.String(),
 		TxHash:      res.TxHash,
 		Reason:      reason,
 		PnlPct:      totalPnlPct,
@@ -1144,12 +1195,20 @@ func (m *Manager) executeExitWithResult(
 	return res, nil
 }
 
+func (m *Manager) cleanupClosedLocked(pos *types.Position) {
+	delete(m.sellWin, pos.Token)
+	delete(m.lastUrgentEval, pos.Token)
+	delete(m.forceExit, pos.Token)
+	delete(m.lpDropCount, pos.ID)
+}
+
 func (m *Manager) markClosed(pos *types.Position, reason string) {
 	now := time.Now()
 	m.mu.Lock()
 	pos.Status = types.PositionClosed
 	pos.CloseReason = reason
 	pos.ClosedAt = &now
+	m.cleanupClosedLocked(pos)
 	m.savePositionsLocked()
 	m.mu.Unlock()
 }
@@ -1168,6 +1227,7 @@ func (m *Manager) recordHoneypotRugLoss(pos *types.Position, trappedAmt *big.Int
 	pos.ClosedAt = &now
 	totalPnlPct := ((pos.RealizedBNB - pos.InitialCostBNB) / pos.InitialCostBNB) * 100.0
 	pos.LastPnlPct = totalPnlPct
+	m.cleanupClosedLocked(pos)
 	m.savePositionsLocked()
 	m.mu.Unlock()
 
@@ -1279,7 +1339,12 @@ func (m *Manager) savePositionsLocked() {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(m.positionsFilePath(), raw, 0o644)
+	p := m.positionsFilePath()
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, p)
 }
 
 func (m *Manager) appendTradeLog(rec types.TradeRecord) {

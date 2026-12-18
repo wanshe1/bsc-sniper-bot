@@ -80,8 +80,20 @@ type Pool struct {
 	rrCounter     atomic.Uint64
 }
 
+func mergeEndpoints(urls, defaults []string) []string {
+	if len(urls) == 0 {
+		out := make([]string, len(defaults))
+		copy(out, defaults)
+		return UniqueNonEmpty(out)
+	}
+	// Never mutate caller's backing slice; honor explicitly curated endpoint list.
+	out := make([]string, len(urls))
+	copy(out, urls)
+	return UniqueNonEmpty(out)
+}
+
 func NewPool(urls []string, perAttemptTimeoutMs int) (*Pool, error) {
-	merged := UniqueNonEmpty(append(urls, DefaultBSCHTTPRPCs...))
+	merged := mergeEndpoints(urls, DefaultBSCHTTPRPCs)
 	var eps []*endpoint
 	for _, u := range merged {
 		parsed, err := url.Parse(u)
@@ -115,7 +127,7 @@ func NewPool(urls []string, perAttemptTimeoutMs int) (*Pool, error) {
 }
 
 func (p *Pool) UpdateEndpoints(urls []string) {
-	merged := UniqueNonEmpty(append(urls, DefaultBSCHTTPRPCs...))
+	merged := mergeEndpoints(urls, DefaultBSCHTTPRPCs)
 	p.mu.Lock()
 	existing := make(map[string]*endpoint, len(p.endpoints))
 	for _, ep := range p.endpoints {
@@ -273,22 +285,28 @@ func (p *Pool) ProbeAll(ctx context.Context) {
 		r.ep.mu.Unlock()
 	}
 
-	// Sort endpoints in-place by healthy first, then lowest latency
+	// Sort endpoints using a consistent snapshot so comparator is transitive and race-free.
+	type sortItem struct {
+		ep      *endpoint
+		healthy bool
+		latMs   int64
+	}
 	p.mu.Lock()
-	sort.SliceStable(p.endpoints, func(i, j int) bool {
-		p.endpoints[i].mu.RLock()
-		hi, li := p.endpoints[i].healthy, p.endpoints[i].latencyMs
-		p.endpoints[i].mu.RUnlock()
-
-		p.endpoints[j].mu.RLock()
-		hj, lj := p.endpoints[j].healthy, p.endpoints[j].latencyMs
-		p.endpoints[j].mu.RUnlock()
-
-		if hi != hj {
-			return hi
+	items := make([]sortItem, len(p.endpoints))
+	for i, ep := range p.endpoints {
+		ep.mu.RLock()
+		items[i] = sortItem{ep: ep, healthy: ep.healthy, latMs: ep.latencyMs}
+		ep.mu.RUnlock()
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].healthy != items[j].healthy {
+			return items[i].healthy
 		}
-		return li < lj
+		return items[i].latMs < items[j].latMs
 	})
+	for i, it := range items {
+		p.endpoints[i] = it.ep
+	}
 	p.mu.Unlock()
 }
 
@@ -305,9 +323,12 @@ func (p *Pool) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	isLogQuery := isEthGetLogsBody(bodyBytes)
+	isSendRawTx := isSendRawTxBody(bodyBytes)
 	var candidates []*endpoint
 	if isLogQuery {
 		candidates = p.pickLogCandidates(5)
+	} else if isSendRawTx {
+		candidates = p.pickCandidates(1) // never silently cross-retry eth_sendRawTransaction after ambiguous send
 	} else {
 		candidates = p.pickCandidates(3)
 	}
@@ -359,12 +380,15 @@ func (p *Pool) RoundTrip(req *http.Request) (*http.Response, error) {
 				ep.markFailure(15 * time.Second)
 			}
 			lastErr = fmt.Errorf("rpc %s read body: %w", ep.rawURL, readErr)
+			if req.Context().Err() != nil {
+				return nil, req.Context().Err()
+			}
 			continue
 		}
 
 		badHTTP := resp.StatusCode != http.StatusOK
 		retryRPC := isRetryableRPCError(respBody)
-		if badHTTP || retryRPC {
+		if (badHTTP && resp.StatusCode != http.StatusBadRequest) || retryRPC {
 			if isLogQuery {
 				// Fast nodes like bsc.rpc.blxrbdn.com (403) and bsc-dataseed (-32005) block eth_getLogs
 				// while remaining great for eth_call; only bench them for log queries.
@@ -383,7 +407,7 @@ func (p *Pool) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 
 		lat := time.Since(t0).Milliseconds()
-		ep.markSuccess(lat)
+		ep.markSuccess(lat, !isLogQuery)
 
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		resp.ContentLength = int64(len(respBody))
@@ -470,6 +494,10 @@ func isEthGetLogsBody(body []byte) bool {
 	return bytes.Contains(body, []byte(`"eth_getLogs"`))
 }
 
+func isSendRawTxBody(body []byte) bool {
+	return bytes.Contains(body, []byte(`"eth_sendRawTransaction"`))
+}
+
 func isKnownLogFriendlyURL(rawURL string) bool {
 	low := strings.ToLower(rawURL)
 	if strings.Contains(low, "publicnode.com") {
@@ -534,13 +562,15 @@ func (e *endpoint) markLogsFailure(cooldown time.Duration) {
 	e.mu.Unlock()
 }
 
-func (e *endpoint) markSuccess(latMs int64) {
+func (e *endpoint) markSuccess(latMs int64, updateLatency bool) {
 	e.successCnt.Add(1)
 	e.mu.Lock()
-	if e.latencyMs > 0 {
-		e.latencyMs = (e.latencyMs*7 + latMs*3) / 10
-	} else {
-		e.latencyMs = latMs
+	if updateLatency {
+		if e.latencyMs > 0 {
+			e.latencyMs = (e.latencyMs*7 + latMs*3) / 10
+		} else {
+			e.latencyMs = latMs
+		}
 	}
 	e.healthy = true
 	e.mu.Unlock()

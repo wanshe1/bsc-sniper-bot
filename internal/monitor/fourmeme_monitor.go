@@ -119,18 +119,22 @@ func (m *FourMemeMonitor) MarkTokenDone(token common.Address) {
 }
 
 func (m *FourMemeMonitor) Start(ctx context.Context) {
-	if !m.cfg.Enabled {
-		log.Println("[FourMemeMonitor] Disabled in config")
-		return
-	}
-	go m.gcLoop(ctx)
-	go m.outcomeLoop(ctx)
-
-	if len(m.wssURLs) > 0 {
-		go m.runWSSWithFallback(ctx)
-	} else {
-		go m.runHTTPPoller(ctx)
-	}
+	go func() {
+		for !m.getConfig().Enabled {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+		}
+		go m.gcLoop(ctx)
+		go m.outcomeLoop(ctx)
+		if len(m.wssURLs) > 0 {
+			m.runWSSWithFallback(ctx)
+		} else {
+			m.runHTTPPoller(ctx)
+		}
+	}()
 }
 
 func (m *FourMemeMonitor) runWSSWithFallback(ctx context.Context) {
@@ -191,8 +195,9 @@ func (m *FourMemeMonitor) runWSSWithFallback(ctx context.Context) {
 					hctx, hcancel := context.WithTimeout(ctx, 4*time.Second)
 					bn, herr := wssClient.BlockNumber(hctx)
 					hcancel()
-					if herr != nil || (lastHeartbeatBlk > 0 && bn <= lastHeartbeatBlk) {
-						log.Printf("[FourMemeMonitor] Zombie WSS detected on %s (err=%v, blk=%d), forcing reconnect...", targetWSS, herr, bn)
+					if herr != nil || (lastHeartbeatBlk > 0 && bn <= lastHeartbeatBlk) || time.Since(lastLogAt) > 180*time.Second {
+						log.Printf("[FourMemeMonitor] Zombie/silent WSS detected on %s (err=%v, blk=%d, idle=%s), forcing reconnect...",
+							targetWSS, herr, bn, time.Since(lastLogAt).Truncate(time.Second))
 						watchdog.Stop()
 						sub.Unsubscribe()
 						wssClient.Close()
@@ -236,27 +241,35 @@ func (m *FourMemeMonitor) runHTTPPoller(ctx context.Context) {
 				continue
 			}
 			from := lastBlock + 1
-			if head-from > 40 {
-				from = head - 40
+			if head-from > 160 {
+				log.Printf("[WARN] [FourMemeMonitor] HTTP poller lagging %d blocks, skipping to head-160", head-from)
+				from = head - 160
 			}
-			query := ethereum.FilterQuery{
-				FromBlock: new(big.Int).SetUint64(from),
-				ToBlock:   new(big.Int).SetUint64(head),
-				Addresses: []common.Address{chainabi.FourMemeManager2Addr},
-				Topics: [][]common.Hash{{
-					chainabi.TopicFourMemeTokenCreate,
-					chainabi.TopicFourMemeTokenPurchase,
-					chainabi.TopicFourMemeTokenSale,
-					chainabi.TopicFourMemeLiquidityAdded,
-				}},
-			}
-			logs, err := m.httpClient.FilterLogs(ctx, query)
-			if err != nil {
-				continue
-			}
-			lastBlock = head
-			for _, lg := range logs {
-				m.handleLog(ctx, lg)
+			for from <= head {
+				to := from + 39
+				if to > head {
+					to = head
+				}
+				query := ethereum.FilterQuery{
+					FromBlock: new(big.Int).SetUint64(from),
+					ToBlock:   new(big.Int).SetUint64(to),
+					Addresses: []common.Address{chainabi.FourMemeManager2Addr},
+					Topics: [][]common.Hash{{
+						chainabi.TopicFourMemeTokenCreate,
+						chainabi.TopicFourMemeTokenPurchase,
+						chainabi.TopicFourMemeTokenSale,
+						chainabi.TopicFourMemeLiquidityAdded,
+					}},
+				}
+				logs, err := m.httpClient.FilterLogs(ctx, query)
+				if err != nil {
+					break
+				}
+				lastBlock = to
+				for _, lg := range logs {
+					m.handleLog(ctx, lg)
+				}
+				from = to + 1
 			}
 		}
 	}
@@ -450,6 +463,25 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 		progressJump = progress - minP
 	}
 
+	// Pre-pass: bump-bot dust filter matching FlapMonitor (blocks paid sub-0.002 BNB churn)
+	dustBuys := make(map[common.Address]int)
+	for _, t := range tr.trades {
+		if t.isBuy && !t.ts.Before(cutoff) && t.bnb < bumpDustBNB {
+			dustBuys[t.actor]++
+		}
+	}
+	var bumpReason string
+	var bumpAddr common.Address
+	maxDust := 0
+	for a, n := range dustBuys {
+		if n > maxDust {
+			maxDust, bumpAddr = n, a
+		}
+	}
+	if maxDust >= bumpRejectDustBuys {
+		bumpReason = fmt.Sprintf("BUMP_BOT_ACTIVITY(%s made %d dust buys < %.3f BNB in %ds)", bumpAddr.Hex()[:10], maxDust, bumpDustBNB, int(winDur.Seconds()))
+	}
+
 	// Prune rolling window & compute stats
 	kept := tr.trades[:0]
 	buyerVol := make(map[common.Address]float64)
@@ -466,16 +498,8 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 		}
 		kept = append(kept, t)
 		inRecent := !t.ts.Before(recentCutoff)
+		isBumpBot := dustBuys[t.actor] >= bumpExcludeDustBuys
 		if t.isBuy {
-			buyCnt++
-			buyBNB += t.bnb
-			if inRecent {
-				recentBuy += t.bnb
-			}
-			buyerVol[t.actor] += t.bnb
-			if t.bnb >= 0.015 {
-				realBuyers[t.actor] = true
-			}
 			if t.blockNum > 0 {
 				blockBuys[t.blockNum]++
 				blockBNB[t.blockNum] += t.bnb
@@ -491,7 +515,22 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 					m.addPendingLocked(tr, id, progress, true)
 				}
 			}
+			if isBumpBot {
+				continue
+			}
+			buyCnt++
+			buyBNB += t.bnb
+			if inRecent {
+				recentBuy += t.bnb
+			}
+			buyerVol[t.actor] += t.bnb
+			if t.bnb >= 0.015 {
+				realBuyers[t.actor] = true
+			}
 		} else {
+			if isBumpBot {
+				continue
+			}
 			sellCnt++
 			sellBNB += t.bnb
 			if inRecent {
@@ -632,7 +671,7 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 				tr, hotCfg.InnerLeader, m.leaderReg,
 				types.PlatformFourMeme, types.StrategyFourMemeHotLeader, chainabi.FourMemeManager2Addr,
 				token, lg.BlockNumber, progress, funds,
-				recentBuy, recentSell, maxRecentSell, progressJump, now,
+				recentBuy, recentSell, maxRecentSell, progressJump, dustBuys, now,
 			)
 		}
 
@@ -681,7 +720,9 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 	if cand != nil {
 		var reason string
 		stage := journal.StageFlapFilter
-		if cand.sig.Strategy == types.StrategyFourMemeHotLeader {
+		if bumpReason != "" {
+			reason = bumpReason
+		} else if cand.sig.Strategy == types.StrategyFourMemeHotLeader {
 			stage = journal.StageHotFilter
 			reason = hotLeaderQualityReject(ctx, m.getHotConfig().InnerLeader, m.startedAt, cand, m.isContract)
 		} else {
@@ -706,6 +747,13 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 				m.MarkTokenDone(token)
 			}
 			return
+		}
+		if cand.sig.Strategy == types.StrategyFourMemeHotLeader {
+			m.mu.Lock()
+			if tr, ok := m.trackers[token]; ok {
+				tr.emittedHotLeader = true
+			}
+			m.mu.Unlock()
 		}
 		emitSig = cand.sig
 	}
@@ -749,7 +797,7 @@ func (m *FourMemeMonitor) earlyQualityReject(ctx context.Context, em config.Flap
 				c.sig.MaxBuyerShare = share
 				break
 			}
-			isC := b.addr != c.creator && m.isContract(ctx, b.addr)
+			isC := m.isContract(ctx, b.addr)
 			if isC {
 				if share > contractCap {
 					c.sig.MaxBuyerShare = share
@@ -786,7 +834,7 @@ func (m *FourMemeMonitor) earlyQualityReject(ctx context.Context, em config.Flap
 		if len(eoa) >= 3 {
 			break
 		}
-		if h.addr != c.creator && m.isContract(ctx, h.addr) {
+		if m.isContract(ctx, h.addr) {
 			continue
 		}
 		eoa = append(eoa, h)

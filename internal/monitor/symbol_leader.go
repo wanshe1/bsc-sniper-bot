@@ -129,9 +129,10 @@ func tryBuildHotLeaderCandidate(
 	recentSell float64,
 	maxRecentSell float64,
 	progressJump float64,
+	dustBuys map[common.Address]int,
 	now time.Time,
 ) *earlyCandidate {
-	if !hl.Enabled || tr.emittedHotLeader {
+	if !hl.Enabled || tr.emittedHotLeader || now.Sub(tr.lastHotAttempt) < 15*time.Second {
 		return nil
 	}
 	if progress < hl.MinProgress || progress > hl.MaxProgress {
@@ -152,6 +153,9 @@ func tryBuildHotLeaderCandidate(
 	var buyCnt, sellCnt int
 	for _, t := range tr.trades {
 		if t.ts.Before(cutoff) {
+			continue
+		}
+		if dustBuys != nil && dustBuys[t.actor] >= bumpExcludeDustBuys {
 			continue
 		}
 		if t.isBuy {
@@ -192,7 +196,8 @@ func tryBuildHotLeaderCandidate(
 		}
 	}
 
-	tr.emittedHotLeader = true
+	// Only record attempt timestamp here; callers set tr.emittedHotLeader = true once quality checks pass.
+	tr.lastHotAttempt = now
 
 	var circ float64
 	hs := make([]holderShare, 0, len(tr.holders))
@@ -296,7 +301,7 @@ func hotLeaderQualityReject(
 				c.sig.MaxBuyerShare = share
 				break
 			}
-			isC := b.addr != c.creator && isContractFn(ctx, b.addr)
+			isC := isContractFn(ctx, b.addr)
 			if isC {
 				if share > contractCap {
 					c.sig.MaxBuyerShare = share
@@ -329,7 +334,7 @@ func hotLeaderQualityReject(
 		if len(eoa) >= 3 {
 			break
 		}
-		if h.addr != c.creator && isContractFn(ctx, h.addr) {
+		if isContractFn(ctx, h.addr) {
 			continue
 		}
 		eoa = append(eoa, h)
@@ -370,7 +375,7 @@ func checkTopBuyerQuality(
 		if len(eoas) >= 5 {
 			break
 		}
-		if b.addr == chainabi.ZeroAddr || (b.addr != creator && isContractFn(ctx, b.addr)) {
+		if b.addr == chainabi.ZeroAddr || isContractFn(ctx, b.addr) {
 			continue
 		}
 		eoas = append(eoas, b.addr)

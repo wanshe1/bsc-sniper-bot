@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -59,6 +61,9 @@ type Server struct {
 	headBlock    uint64
 	walletStat   trader.WalletStatus
 	bnbPriceUSDT float64
+
+	loginMu    sync.Mutex
+	loginFails map[string][]time.Time
 }
 
 func NewServer(
@@ -97,6 +102,7 @@ func NewServer(
 		executor:     executor,
 		posMgr:       posMgr,
 		notifier:     notifier,
+		loginFails:   make(map[string][]time.Time),
 	}
 }
 
@@ -137,6 +143,8 @@ func (s *Server) Start(ctx context.Context) error {
 		Addr:              webCfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -211,12 +219,13 @@ func (s *Server) isAuthorized(r *http.Request) bool {
 	if exp == "" {
 		return true
 	}
-	if c, err := r.Cookie("bsc_bot_session"); err == nil && c.Value == exp {
+	if c, err := r.Cookie("bsc_bot_session"); err == nil && subtle.ConstantTimeCompare([]byte(c.Value), []byte(exp)) == 1 {
 		return true
 	}
 	if hdr := strings.TrimSpace(r.Header.Get("X-Auth-Token")); hdr != "" {
 		sum := sha256.Sum256([]byte("bsc-sniper-auth:" + hdr))
-		if hex.EncodeToString(sum[:]) == exp || hdr == exp {
+		if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(exp)) == 1 ||
+			subtle.ConstantTimeCompare([]byte(hdr), []byte(exp)) == 1 {
 			return true
 		}
 	}
@@ -233,24 +242,71 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func (s *Server) isLoginBlocked(ip string, now time.Time) bool {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	cutoff := now.Add(-1 * time.Minute)
+	fails := s.loginFails[ip][:0]
+	for _, ts := range s.loginFails[ip] {
+		if ts.After(cutoff) {
+			fails = append(fails, ts)
+		}
+	}
+	if len(fails) == 0 {
+		delete(s.loginFails, ip)
+		return false
+	}
+	s.loginFails[ip] = fails
+	return len(fails) >= 5
+}
+
+func (s *Server) recordLoginFail(ip string, now time.Time) {
+	s.loginMu.Lock()
+	s.loginFails[ip] = append(s.loginFails[ip], now)
+	s.loginMu.Unlock()
+}
+
+func (s *Server) clearLoginFails(ip string) {
+	s.loginMu.Lock()
+	delete(s.loginFails, ip)
+	s.loginMu.Unlock()
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
+	now := time.Now()
+	ip := s.clientIP(r)
+	if s.isLoginBlocked(ip, now) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "密码错误次数过多，请 1 分钟后再试"})
+		return
+	}
 	var req struct {
 		Password string `json:"password"`
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
 	s.cfgMu.RLock()
 	pw := s.cfg.Web.AuthPassword
 	s.cfgMu.RUnlock()
 
-	if pw != "" && req.Password != pw {
+	if pw != "" && subtle.ConstantTimeCompare([]byte(req.Password), []byte(pw)) != 1 {
+		s.recordLoginFail(ip, now)
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "访问密码错误"})
 		return
 	}
+	s.clearLoginFails(ip)
 
 	tok := s.expectedToken()
 	http.SetCookie(w, &http.Cookie{
@@ -484,6 +540,7 @@ func (s *Server) handleManualBuy(w http.ResponseWriter, r *http.Request) {
 		AmountBNB     float64 `json:"amount_bnb"`
 		ForceOverride bool    `json:"force_override"`
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -491,6 +548,10 @@ func (s *Server) handleManualBuy(w http.ResponseWriter, r *http.Request) {
 	addrStr := strings.TrimSpace(req.Token)
 	if !common.IsHexAddress(addrStr) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无效的合约地址"})
+		return
+	}
+	if req.AmountBNB < 0 || req.AmountBNB > 10.0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "手动买入金额必须在 0~10 BNB 之间"})
 		return
 	}
 
@@ -502,6 +563,10 @@ func (s *Server) handleManualBuy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	if (sig.Platform == types.PlatformPancakeV2 || sig.Platform == types.PlatformPancakeV3) && sig.Pool == chainabi.ZeroAddr {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未找到有效的 PancakeSwap WBNB 流动性池"})
+		return
+	}
 
 	if (!rep.CanBuy || !rep.CanSell) && !req.ForceOverride {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
@@ -510,6 +575,13 @@ func (s *Server) handleManualBuy(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	releaseSlot, canOpen, skipReason := s.posMgr.TryReserveOpen(sig.Token, sig.Symbol)
+	if !canOpen {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("仓位风控拦截: %s", skipReason)})
+		return
+	}
+	defer releaseSlot()
 
 	buyRes, err := s.executor.ExecuteBuyCustom(ctx, sig, rep, req.AmountBNB)
 	if err != nil {
@@ -596,6 +668,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		var incoming config.Config
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("JSON 解析错误: %v", err)})
 			return
@@ -603,14 +676,21 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 		s.cfgMu.Lock()
 		if incoming.Execution.PrivateKey == "********" || incoming.Execution.PrivateKey == "" {
-			if incoming.Execution.PrivateKey == "********" {
-				incoming.Execution.PrivateKey = s.cfg.Execution.PrivateKey
-			}
+			incoming.Execution.PrivateKey = s.cfg.Execution.PrivateKey
 		}
 		if incoming.Web.AuthPassword == "********" || incoming.Web.AuthPassword == "" {
-			if incoming.Web.AuthPassword == "********" {
-				incoming.Web.AuthPassword = s.cfg.Web.AuthPassword
-			}
+			incoming.Web.AuthPassword = s.cfg.Web.AuthPassword
+		}
+		if incoming.Telegram.BotToken == "********" || incoming.Telegram.BotToken == "" {
+			incoming.Telegram.BotToken = s.cfg.Telegram.BotToken
+		}
+		if incoming.Network.ChainID == 0 {
+			incoming.Network.ChainID = s.cfg.Network.ChainID
+		}
+		if s.executor.ChainID() > 0 && incoming.Network.ChainID != s.executor.ChainID() {
+			s.cfgMu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "修改 chain_id 需要重启服务"})
+			return
 		}
 		incoming.Web.Enabled = s.cfg.Web.Enabled
 		if incoming.Web.ListenAddr == "" {
@@ -656,9 +736,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 		if saveErr != nil {
 			log.Printf("[WARN] Hot-reloaded config in memory, but disk save failed: %v", saveErr)
-		} else {
-			log.Println("[WebUI] Configuration hot-reloaded & saved to config.yaml")
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warning": fmt.Sprintf("内存已生效，但写入 config.yaml 失败: %v", saveErr)})
+			return
 		}
+		log.Println("[WebUI] Configuration hot-reloaded & saved to config.yaml")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
 	default:

@@ -47,7 +47,10 @@ func (n NetworkConfig) EffectiveHTTPRPCs(defaults []string) []string {
 		all = append(all, strings.TrimSpace(n.HTTPRPC))
 	}
 	all = append(all, n.HTTPRPCs...)
-	all = append(all, defaults...)
+	// Only append built-in defaults when operator didn't explicitly curate http_rpcs.
+	if len(n.HTTPRPCs) == 0 {
+		all = append(all, defaults...)
+	}
 	return dedupStrings(all)
 }
 
@@ -57,7 +60,9 @@ func (n NetworkConfig) EffectiveWSSRPCs(defaults []string) []string {
 		all = append(all, strings.TrimSpace(n.WSSRPC))
 	}
 	all = append(all, n.WSSRPCs...)
-	all = append(all, defaults...)
+	if len(n.WSSRPCs) == 0 {
+		all = append(all, defaults...)
+	}
 	return dedupStrings(all)
 }
 
@@ -67,7 +72,9 @@ func (n NetworkConfig) EffectiveAntiMEVRPCs(defaults []string) []string {
 		all = append(all, strings.TrimSpace(n.AntiMEVRPC))
 	}
 	all = append(all, n.AntiMEVRPCs...)
-	all = append(all, defaults...)
+	if len(n.AntiMEVRPCs) == 0 {
+		all = append(all, defaults...)
+	}
 	return dedupStrings(all)
 }
 
@@ -91,9 +98,13 @@ func dedupStrings(in []string) []string {
 type ExecutionConfig struct {
 	DryRun             bool    `yaml:"dry_run" json:"dry_run"`
 	PrivateKey         string  `yaml:"private_key" json:"private_key,omitempty"`
-	BuyAmountBNB       float64 `yaml:"buy_amount_bnb" json:"buy_amount_bnb"`
-	MaxSlippageBps     uint64  `yaml:"max_slippage_bps" json:"max_slippage_bps"`
-	GasPriceMultiplier float64 `yaml:"gas_price_multiplier" json:"gas_price_multiplier"`
+	BuyAmountBNB            float64 `yaml:"buy_amount_bnb" json:"buy_amount_bnb"`
+	HotLeaderBuyBNB         float64 `yaml:"hot_leader_buy_bnb,omitempty" json:"hot_leader_buy_bnb,omitempty"`
+	GradBuyBNB              float64 `yaml:"grad_buy_bnb,omitempty" json:"grad_buy_bnb,omitempty"`
+	MaxSlippageBps          uint64  `yaml:"max_slippage_bps" json:"max_slippage_bps"`
+	HotLeaderMaxSlippageBps uint64  `yaml:"hot_leader_max_slippage_bps,omitempty" json:"hot_leader_max_slippage_bps,omitempty"`
+	GradMaxSlippageBps      uint64  `yaml:"grad_max_slippage_bps,omitempty" json:"grad_max_slippage_bps,omitempty"`
+	GasPriceMultiplier      float64 `yaml:"gas_price_multiplier" json:"gas_price_multiplier"`
 	MaxGasGwei         float64 `yaml:"max_gas_gwei" json:"max_gas_gwei"`
 	BuyGasLimit        uint64  `yaml:"buy_gas_limit" json:"buy_gas_limit"`
 	SellGasLimit       uint64  `yaml:"sell_gas_limit" json:"sell_gas_limit"`
@@ -299,7 +310,11 @@ func Save(path string, cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("marshal yaml: %w", err)
 	}
-	return os.WriteFile(path, raw, 0o600)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func DefaultConfig() *Config {
@@ -517,8 +532,26 @@ func (c *Config) Validate() error {
 	if c.Execution.BuyAmountBNB <= 0 {
 		return errors.New("execution.buy_amount_bnb must be > 0")
 	}
+	if c.Execution.HotLeaderBuyBNB < 0 || c.Execution.GradBuyBNB < 0 {
+		return errors.New("strategy buy_amount_bnb overrides must be >= 0")
+	}
+	if c.Execution.MaxSlippageBps > 5000 || c.Execution.HotLeaderMaxSlippageBps > 5000 || c.Execution.GradMaxSlippageBps > 5000 {
+		return errors.New("max_slippage_bps must be <= 5000 (50%)")
+	}
+	if c.Execution.GasPriceMultiplier < 0 || c.Execution.GasPriceMultiplier > 10.0 {
+		return errors.New("execution.gas_price_multiplier must be in [0, 10.0]")
+	}
+	if c.Execution.MaxGasGwei < 0 || c.Execution.MaxGasGwei > 20.0 {
+		return errors.New("execution.max_gas_gwei must be in [0, 20.0]")
+	}
 	if !c.Execution.DryRun && c.Execution.PrivateKey == "" {
 		return errors.New("实盘模式 (dry_run=false) 必须先配置热钱包私钥")
+	}
+	if c.Position.MaxOpenPositions < 0 {
+		return errors.New("position.max_open_positions must be >= 0")
+	}
+	if c.Position.HardStopLossPct >= 0 {
+		return errors.New("position.hard_stop_loss_pct 必须为负数 (如 -15)")
 	}
 	if c.Position.TP1SellRatio <= 0 || c.Position.TP1SellRatio > 1.0 {
 		return errors.New("position.tp1_sell_ratio 必须在 (0, 1.0] 之间")
@@ -526,10 +559,16 @@ func (c *Config) Validate() error {
 	if c.Position.TP0SellRatio < 0 || c.Position.TP0SellRatio >= 1.0 {
 		return errors.New("position.tp0_sell_ratio 必须在 [0, 1.0) 之间 (0 = 关闭)")
 	}
+	if c.Flap.EarlyMomentum.MaxProgress > 0 && c.Flap.EarlyMomentum.MinProgress > c.Flap.EarlyMomentum.MaxProgress {
+		return errors.New("flap.early_momentum.min_progress 不能大于 max_progress")
+	}
+	if c.FourMeme.EarlyMomentum.MaxProgress > 0 && c.FourMeme.EarlyMomentum.MinProgress > c.FourMeme.EarlyMomentum.MaxProgress {
+		return errors.New("fourmeme.early_momentum.min_progress 不能大于 max_progress")
+	}
 	return nil
 }
 
-// MaskedCopy returns a copy safe to send to frontend UI (masks private key & auth password).
+// MaskedCopy returns a copy safe to send to frontend UI (masks private key, auth password & telegram token).
 func (c *Config) MaskedCopy() Config {
 	cp := *c
 	if cp.Execution.PrivateKey != "" {
@@ -537,6 +576,9 @@ func (c *Config) MaskedCopy() Config {
 	}
 	if cp.Web.AuthPassword != "" {
 		cp.Web.AuthPassword = "********"
+	}
+	if cp.Telegram.BotToken != "" {
+		cp.Telegram.BotToken = "********"
 	}
 	return cp
 }

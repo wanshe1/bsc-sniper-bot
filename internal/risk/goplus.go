@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,6 +21,13 @@ type GoPlusInfo struct {
 	IsBlacklisted      bool
 	SlippageModifiable bool
 	CanTakeBackOwner   bool
+	HiddenOwner        bool
+	TransferPausable   bool
+	CannotSellAll      bool
+	IsAntiWhale        bool
+	IsProxy            bool
+	SelfDestruct       bool
+	ExternalCall       bool
 	HolderCount        string
 	LockedLPPct        float64
 }
@@ -49,13 +57,19 @@ func (g *GoPlusClient) FetchBSCTokenSecurity(ctx context.Context, token common.A
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("goplus HTTP %d", resp.StatusCode)
+	}
 
 	var payload struct {
 		Code   int                       `json:"code"`
 		Result map[string]map[string]any `json:"result"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&payload); err != nil {
 		return nil, err
+	}
+	if payload.Code != 1 {
+		return nil, fmt.Errorf("goplus api code %d", payload.Code)
 	}
 
 	entry, ok := payload.Result[addrLower]
@@ -112,6 +126,13 @@ func (g *GoPlusClient) FetchBSCTokenSecurity(ctx context.Context, token common.A
 		IsBlacklisted:      flag("is_blacklisted"),
 		SlippageModifiable: flag("slippage_modifiable"),
 		CanTakeBackOwner:   flag("can_take_back_ownership"),
+		HiddenOwner:        flag("hidden_owner"),
+		TransferPausable:   flag("transfer_pausable"),
+		CannotSellAll:      flag("cannot_sell_all"),
+		IsAntiWhale:        flag("is_anti_whale"),
+		IsProxy:            flag("is_proxy"),
+		SelfDestruct:       flag("selfdestruct"),
+		ExternalCall:       flag("external_call"),
 		HolderCount:        str("holder_count"),
 		LockedLPPct:        lockedPct,
 	}, nil

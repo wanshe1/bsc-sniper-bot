@@ -33,6 +33,7 @@ type BuyResult struct {
 type SellResult struct {
 	BNBReceived float64
 	GasBNB      float64
+	TokensSold  *big.Int
 	TxHash      string
 }
 
@@ -87,9 +88,13 @@ type Executor struct {
 	privKey    *ecdsa.PrivateKey
 	walletAddr common.Address
 
+	txMu      sync.Mutex
 	nonceMu   sync.Mutex
 	nextNonce uint64
 	nonceInit bool
+
+	approveMu       sync.Mutex
+	approveInFlight map[string]chan struct{}
 
 	guard *txGuard
 }
@@ -102,11 +107,12 @@ func NewExecutor(
 	chainID int64,
 ) (*Executor, error) {
 	ex := &Executor{
-		httpClient:     httpClient,
-		antiMevClients: antiMevClients,
-		pancakeEval:    pancakeEval,
-		chainID:        big.NewInt(chainID),
-		guard:          newTxGuard(""),
+		httpClient:      httpClient,
+		antiMevClients:  antiMevClients,
+		pancakeEval:     pancakeEval,
+		chainID:         big.NewInt(chainID),
+		approveInFlight: make(map[string]chan struct{}),
+		guard:           newTxGuard(""),
 	}
 	if err := ex.UpdateConfig(cfg); err != nil {
 		return nil, err
@@ -135,6 +141,20 @@ func (e *Executor) ResetGuard(resetDailyGas bool) {
 	if e.guard != nil {
 		e.guard.Reset(resetDailyGas)
 	}
+}
+
+// SetGuardAlertFunc registers a callback invoked when the global live TxGuard trips.
+func (e *Executor) SetGuardAlertFunc(fn func(reason string)) {
+	if e.guard != nil {
+		e.guard.SetOnTrip(fn)
+	}
+}
+
+func (e *Executor) ChainID() int64 {
+	if e.chainID == nil {
+		return 0
+	}
+	return e.chainID.Int64()
 }
 
 func (e *Executor) UpdateConfig(cfg config.ExecutionConfig) error {
@@ -245,7 +265,7 @@ func (e *Executor) estimateGasCostBNB(ctx context.Context, cfg config.ExecutionC
 	}
 	gp, err := e.suggestBoostedGasPrice(ctx, cfg)
 	if err != nil || gp.Sign() <= 0 {
-		gp = big.NewInt(1_150_000_000)
+		gp = big.NewInt(100_000_000) // 0.1 Gwei conservative BSC fallback for dry-run estimation
 	}
 	feeWei := new(big.Int).Mul(gp, new(big.Int).SetUint64(gasUnits))
 	return chainabi.WeiToBNB(feeWei)
@@ -424,10 +444,28 @@ func (e *Executor) QuoteSellBNB(ctx context.Context, platform types.Platform, to
 }
 
 func (e *Executor) ExecuteBuy(ctx context.Context, sig *types.TokenSignal, rep *types.RiskReport) (*BuyResult, error) {
-	return e.ExecuteBuyCustom(ctx, sig, rep, 0)
+	e.cfgMu.RLock()
+	cfg := e.cfg
+	e.cfgMu.RUnlock()
+	var amt float64
+	var slip uint64
+	if sig != nil {
+		if sig.Strategy.IsHotChase() {
+			amt = cfg.HotLeaderBuyBNB
+			slip = cfg.HotLeaderMaxSlippageBps
+		} else if sig.Strategy == types.StrategyFlapGraduation80 || sig.Strategy == types.StrategyFourMemeGraduation80 {
+			amt = cfg.GradBuyBNB
+			slip = cfg.GradMaxSlippageBps
+		}
+	}
+	return e.ExecuteBuyWithSlippage(ctx, sig, rep, amt, slip)
 }
 
 func (e *Executor) ExecuteBuyCustom(ctx context.Context, sig *types.TokenSignal, rep *types.RiskReport, overrideAmountBNB float64) (*BuyResult, error) {
+	return e.ExecuteBuyWithSlippage(ctx, sig, rep, overrideAmountBNB, 0)
+}
+
+func (e *Executor) ExecuteBuyWithSlippage(ctx context.Context, sig *types.TokenSignal, rep *types.RiskReport, overrideAmountBNB float64, overrideSlippageBps uint64) (*BuyResult, error) {
 	e.cfgMu.RLock()
 	cfg := e.cfg
 	walletAddr := e.walletAddr
@@ -446,6 +484,10 @@ func (e *Executor) ExecuteBuyCustom(ctx context.Context, sig *types.TokenSignal,
 	if overrideAmountBNB > 0 {
 		buyBNB = overrideAmountBNB
 	}
+	maxSlip := cfg.MaxSlippageBps
+	if overrideSlippageBps > 0 {
+		maxSlip = overrideSlippageBps
+	}
 	buyWei := chainabi.BNBToWei(buyBNB)
 
 	// Step 1: Broadcast-moment quote (T0) & slippage floor calculation
@@ -454,7 +496,7 @@ func (e *Executor) ExecuteBuyCustom(ctx context.Context, sig *types.TokenSignal,
 		return nil, fmt.Errorf("buy T0 quote failed: %w", err)
 	}
 
-	slippageBps := cfg.MaxSlippageBps
+	slippageBps := maxSlip
 	if buyTaxBps+300 > slippageBps {
 		slippageBps = buyTaxBps + 300
 	}
@@ -462,7 +504,7 @@ func (e *Executor) ExecuteBuyCustom(ctx context.Context, sig *types.TokenSignal,
 		slippageBps = 4900
 	}
 	// Pre-tax AMM output floor for slippage check across block boundary
-	ammMinOutT0 := applySlippage(quotedT0, cfg.MaxSlippageBps)
+	ammMinOutT0 := applySlippage(quotedT0, maxSlip)
 	txMinOut := applySlippage(quotedT0, slippageBps)
 
 	// STRICT REALISTIC SIMULATION MODE
@@ -475,7 +517,7 @@ func (e *Executor) ExecuteBuyCustom(ctx context.Context, sig *types.TokenSignal,
 			return nil, fmt.Errorf("strict-sim next-block (#%d->#%d) quote failed: %w", b0, b1, err)
 		}
 		if quotedT1.Cmp(ammMinOutT0) < 0 {
-			return nil, fmt.Errorf("严苛仿真滑点拒单: 广播区块#%d->打包区块#%d 期间被抢跑拉盘，报价低于滑点下限 (%d bps)", b0, b1, cfg.MaxSlippageBps)
+			return nil, fmt.Errorf("严苛仿真滑点拒单: 广播区块#%d->打包区块#%d 期间被抢跑拉盘，报价低于滑点下限 (%d bps)", b0, b1, maxSlip)
 		}
 
 		actualTokens := new(big.Int).Set(quotedT1)
@@ -504,13 +546,15 @@ func (e *Executor) ExecuteBuyCustom(ctx context.Context, sig *types.TokenSignal,
 	}
 
 	// LIVE ON-CHAIN EXECUTION
-	// Enforce 0.015 BNB untouchable gas safety cushion so open positions always have BNB to sell
-	if wBal, bErr := e.httpClient.BalanceAt(ctx, walletAddr, nil); bErr == nil && wBal != nil {
-		minRequiredBNB := buyBNB + 0.015
-		haveBNB := chainabi.WeiToBNB(wBal)
-		if haveBNB < minRequiredBNB {
-			return nil, fmt.Errorf("实盘余额保护拦截: 当前钱包 %.4f BNB 低于 买入(%.4f)+Gas保底(0.0150)=%.4f BNB", haveBNB, buyBNB, minRequiredBNB)
-		}
+	// Enforce 0.015 BNB untouchable gas safety cushion (fail-closed on BalanceAt RPC error).
+	wBal, bErr := e.httpClient.BalanceAt(ctx, walletAddr, nil)
+	if bErr != nil || wBal == nil {
+		return nil, fmt.Errorf("实盘余额查询失败，拒绝盲买: %w", bErr)
+	}
+	minRequiredBNB := buyBNB + 0.015
+	haveBNB := chainabi.WeiToBNB(wBal)
+	if haveBNB < minRequiredBNB {
+		return nil, fmt.Errorf("实盘余额保护拦截: 当前钱包 %.4f BNB 低于 买入(%.4f)+Gas保底(0.0150)=%.4f BNB", haveBNB, buyBNB, minRequiredBNB)
 	}
 
 	balBefore, _ := e.erc20Balance(ctx, sig.Token, walletAddr)
@@ -599,25 +643,38 @@ func (e *Executor) ExecuteBuyCustom(ctx context.Context, sig *types.TokenSignal,
 		gasBNB = chainabi.WeiToBNB(gasFeeWei)
 	}
 
-	balAfter, err := e.erc20Balance(ctx, sig.Token, walletAddr)
-	if err != nil {
-		return nil, fmt.Errorf("read post-buy balance: %w", err)
+	var received *big.Int
+	var lastBalErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(500 * time.Millisecond)
+		}
+		balAfter, err := e.erc20Balance(ctx, sig.Token, walletAddr)
+		if err != nil {
+			lastBalErr = err
+			continue
+		}
+		diff := new(big.Int).Sub(balAfter, balBefore)
+		if diff.Sign() > 0 {
+			received = diff
+			break
+		}
 	}
-	received := new(big.Int).Sub(balAfter, balBefore)
-	if received.Sign() <= 0 {
+	if received == nil || received.Sign() <= 0 {
+		log.Printf("[WARN] Post-buy balance lag for %s (err=%v), falling back to txMinOut=%s", sig.Token.Hex(), lastBalErr, txMinOut.String())
 		received = txMinOut
 	}
 
 	if cfg.PreApprove {
-		go func(tok, sp common.Address) {
+		go func(tok, sp common.Address, amt *big.Int) {
 			actx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			if err := e.EnsureAllowance(actx, tok, sp, received); err != nil {
+			if err := e.EnsureAllowance(actx, tok, sp, amt); err != nil {
 				log.Printf("[WARN] Pre-approve failed for %s: %v", tok.Hex(), err)
 			} else {
 				log.Printf("[Executor] Pre-approved %s for instant 1-tx exit", tok.Hex())
 			}
-		}(sig.Token, spender)
+		}(sig.Token, spender, new(big.Int).Set(received))
 	}
 
 	return &BuyResult{
@@ -647,6 +704,14 @@ func (e *Executor) ExecuteSell(
 	if (quoteErr != nil || quotedT0.Sign() == 0) && (pos.Platform == types.PlatformFlap || pos.Platform == types.PlatformFourMeme) {
 		if v2Out, err2 := e.QuoteSellBNB(ctx, types.PlatformPancakeV2, pos.Token, 0, sellAmount); err2 == nil && v2Out.Sign() > 0 {
 			pos.Platform = types.PlatformPancakeV2
+			pos.IsFlapGraduated = true
+			if pos.Pool == chainabi.ZeroAddr && e.pancakeEval != nil {
+				pctx, pcancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+				if _, pair, _, _ := e.pancakeEval.FindBestPancakePool(pctx, pos.Token); pair != chainabi.ZeroAddr {
+					pos.Pool = pair
+				}
+				pcancel()
+			}
 			quotedT0 = v2Out
 			quoteErr = nil
 		}
@@ -712,6 +777,7 @@ func (e *Executor) ExecuteSell(
 		return &SellResult{
 			BNBReceived: netBNB,
 			GasBNB:      gasBNB,
+			TokensSold:  new(big.Int).Set(sellAmount),
 			TxHash:      fakeHash,
 		}, nil
 	}
@@ -740,8 +806,6 @@ func (e *Executor) ExecuteSell(
 	if err := e.EnsureAllowance(ctx, pos.Token, spender, sellAmount); err != nil {
 		return nil, fmt.Errorf("approve before sell: %w", err)
 	}
-
-	bnbBefore, _ := e.httpClient.BalanceAt(ctx, walletAddr, nil)
 
 	var (
 		toAddr   common.Address
@@ -796,8 +860,8 @@ func (e *Executor) ExecuteSell(
 	}
 
 	// Mandatory zero-gas pre-broadcast simulation from our REAL wallet address.
-	// Catches delayed honeypots, selective wallet blacklists (e.g. CATLIFE), and drained pools
-	// BEFORE broadcasting on-chain so we NEVER burn gas on guaranteed reverts.
+	// Return retryable SELL_SIM_REVERTED so a single transient RPC/curve glitch never
+	// permanently writes off a healthy position; true honeypots still auto-close after 3 fails.
 	simCtx, simCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
 	_, simErr := e.httpClient.CallContract(simCtx, ethereum.CallMsg{
 		From: walletAddr,
@@ -807,43 +871,93 @@ func (e *Executor) ExecuteSell(
 	}, nil)
 	simCancel()
 	if simErr != nil && isEVMRevertError(simErr) {
-		if emergency || minBNBOut.Sign() == 0 {
-			return nil, fmt.Errorf("HONEYPOT_TRAPPED(live sell pre-sim reverted with 0 slippage: %v)", simErr)
-		}
-		return nil, fmt.Errorf("SELL_SIM_REVERTED(%v)", simErr)
+		return nil, fmt.Errorf("SELL_SIM_REVERTED(emergency=%v: %v)", emergency, simErr)
 	}
 
-	txHash, receipt, err := e.sendAndConfirm(ctx, toAddr, big.NewInt(0), calldata, cfg.SellGasLimit, true)
+	// Serialize balance snapshot + live sell tx so concurrent trades never cross-pollute BNBReceived.
+	e.txMu.Lock()
+	bnbBefore, bBeforeErr := e.httpClient.BalanceAt(ctx, walletAddr, nil)
+	txHash, receipt, err := e.sendAndConfirmLocked(ctx, toAddr, big.NewInt(0), calldata, cfg.SellGasLimit, true)
 	if err != nil {
+		e.txMu.Unlock()
 		return nil, err
 	}
 	if receipt.Status != ethtypes.ReceiptStatusSuccessful {
+		e.txMu.Unlock()
 		return nil, fmt.Errorf("sell tx reverted: %s", txHash)
 	}
 
+	gasBNB := 0.0
+	if receipt.EffectiveGasPrice != nil {
+		gasBNB = chainabi.WeiToBNB(new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed)))
+	}
+
 	if pos.Platform == types.PlatformPancakeV3 {
-		if wbnbBal, err := e.erc20Balance(ctx, chainabi.WBNBAddr, walletAddr); err == nil && wbnbBal.Sign() > 0 {
-			if uwData, err := chainabi.ERC20ABI.Pack("withdraw", wbnbBal); err == nil {
-				_, _, _ = e.sendAndConfirm(ctx, chainabi.WBNBAddr, big.NewInt(0), uwData, 90000, false)
+		if wbnbBal, wErr := e.erc20Balance(ctx, chainabi.WBNBAddr, walletAddr); wErr == nil && wbnbBal.Sign() > 0 {
+			if uwData, uErr := chainabi.ERC20ABI.Pack("withdraw", wbnbBal); uErr == nil {
+				uwHash, uwRec, uwErr := e.sendAndConfirmLocked(ctx, chainabi.WBNBAddr, big.NewInt(0), uwData, 90000, false)
+				if uwErr != nil {
+					log.Printf("[WARN] PancakeV3 WBNB unwrap failed for %s: %v", pos.Symbol, uwErr)
+				} else if uwRec != nil && uwRec.EffectiveGasPrice != nil {
+					gasBNB += chainabi.WeiToBNB(new(big.Int).Mul(uwRec.EffectiveGasPrice, new(big.Int).SetUint64(uwRec.GasUsed)))
+					if uwRec.Status != ethtypes.ReceiptStatusSuccessful {
+						log.Printf("[WARN] PancakeV3 WBNB unwrap reverted: %s", uwHash)
+					}
+				}
 			}
 		}
 	}
 
-	bnbAfter, err := e.httpClient.BalanceAt(ctx, walletAddr, nil)
+	bnbAfter, bAfterErr := e.httpClient.BalanceAt(ctx, walletAddr, nil)
+	e.txMu.Unlock()
+
 	var bnbGot float64
-	if err == nil && bnbBefore != nil && bnbAfter.Cmp(bnbBefore) > 0 {
-		bnbGot = chainabi.WeiToBNB(new(big.Int).Sub(bnbAfter, bnbBefore))
+	if bBeforeErr == nil && bAfterErr == nil && bnbBefore != nil && bnbAfter != nil {
+		if bnbAfter.Cmp(bnbBefore) > 0 {
+			bnbGot = chainabi.WeiToBNB(new(big.Int).Sub(bnbAfter, bnbBefore))
+		}
 	} else if quotedT0 != nil {
-		bnbGot = chainabi.WeiToBNB(quotedT0)
+		log.Printf("[WARN] Sell balance delta unavailable for %s (bErr=%v/%v), estimating from quote", pos.Symbol, bBeforeErr, bAfterErr)
+		bnbGot = chainabi.WeiToBNB(quotedT0) - gasBNB
+		if bnbGot < 0 {
+			bnbGot = 0
+		}
 	}
 
 	return &SellResult{
 		BNBReceived: bnbGot,
+		GasBNB:      gasBNB,
+		TokensSold:  new(big.Int).Set(sellAmount),
 		TxHash:      txHash,
 	}, nil
 }
 
 func (e *Executor) EnsureAllowance(ctx context.Context, token, spender common.Address, needed *big.Int) error {
+	// Deduplicate concurrent approve calls (e.g. background PreApprove vs immediate ExecuteSell).
+	key := token.Hex() + ":" + spender.Hex()
+	for {
+		e.approveMu.Lock()
+		ch, busy := e.approveInFlight[key]
+		if !busy {
+			ch = make(chan struct{})
+			e.approveInFlight[key] = ch
+			e.approveMu.Unlock()
+			defer func() {
+				e.approveMu.Lock()
+				delete(e.approveInFlight, key)
+				close(ch)
+				e.approveMu.Unlock()
+			}()
+			break
+		}
+		e.approveMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+
 	e.cfgMu.RLock()
 	walletAddr := e.walletAddr
 	e.cfgMu.RUnlock()
@@ -853,11 +967,12 @@ func (e *Executor) EnsureAllowance(ctx context.Context, token, spender common.Ad
 		return err
 	}
 	out, err := e.httpClient.CallContract(ctx, ethereum.CallMsg{To: &token, Data: allowData}, nil)
-	if err == nil && len(out) >= 32 {
-		cur := new(big.Int).SetBytes(out[:32])
-		if cur.Cmp(needed) >= 0 {
-			return nil
-		}
+	if err != nil || len(out) < 32 {
+		return fmt.Errorf("query allowance failed: %w", err)
+	}
+	cur := new(big.Int).SetBytes(out[:32])
+	if cur.Cmp(needed) >= 0 {
+		return nil
 	}
 
 	maxUint := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
@@ -874,7 +989,7 @@ func (e *Executor) EnsureAllowance(ctx context.Context, token, spender common.Ad
 	}, nil)
 	simCancel()
 	if appSimErr != nil && isEVMRevertError(appSimErr) {
-		return fmt.Errorf("HONEYPOT_TRAPPED(approve pre-sim reverted: %v)", appSimErr)
+		return fmt.Errorf("APPROVE_SIM_REVERTED(%v)", appSimErr)
 	}
 	txHash, receipt, err := e.sendAndConfirm(ctx, token, big.NewInt(0), appData, 100000, false)
 	if err != nil {
@@ -887,6 +1002,19 @@ func (e *Executor) EnsureAllowance(ctx context.Context, token, spender common.Ad
 }
 
 func (e *Executor) sendAndConfirm(
+	ctx context.Context,
+	to common.Address,
+	value *big.Int,
+	data []byte,
+	gasLimit uint64,
+	useAntiMEV bool,
+) (string, *ethtypes.Receipt, error) {
+	e.txMu.Lock()
+	defer e.txMu.Unlock()
+	return e.sendAndConfirmLocked(ctx, to, value, data, gasLimit, useAntiMEV)
+}
+
+func (e *Executor) sendAndConfirmLocked(
 	ctx context.Context,
 	to common.Address,
 	value *big.Int,
@@ -1013,8 +1141,8 @@ func (e *Executor) sendAndConfirm(
 
 func (e *Executor) suggestBoostedGasPrice(ctx context.Context, cfg config.ExecutionConfig) (*big.Int, error) {
 	base, err := e.httpClient.SuggestGasPrice(ctx)
-	if err != nil || base.Sign() <= 0 {
-		base = big.NewInt(1_000_000_000)
+	if err != nil || base == nil || base.Sign() <= 0 {
+		return nil, fmt.Errorf("suggest gas price failed: %w", err)
 	}
 	multBps := int64(cfg.GasPriceMultiplier * 10000)
 	if multBps < 10000 {
@@ -1050,6 +1178,67 @@ func (e *Executor) resetNonce() {
 	e.nonceMu.Lock()
 	e.nonceInit = false
 	e.nonceMu.Unlock()
+}
+
+// PreCheckLiveSell performs a zero-gas eth_call sellability simulation from our real hot wallet
+// (when allowance already covers sellAmt) to detect selective wallet blacklists before exit time.
+func (e *Executor) PreCheckLiveSell(ctx context.Context, pos *types.Position, sellAmt *big.Int) error {
+	if pos == nil || sellAmt == nil || sellAmt.Sign() <= 0 {
+		return nil
+	}
+	e.cfgMu.RLock()
+	cfg := e.cfg
+	walletAddr := e.walletAddr
+	e.cfgMu.RUnlock()
+	if cfg.DryRun || walletAddr == (common.Address{}) {
+		return nil
+	}
+	spender := spenderForPlatform(pos.Platform)
+	allowData, err := chainabi.ERC20ABI.Pack("allowance", walletAddr, spender)
+	if err != nil {
+		return nil
+	}
+	out, err := e.httpClient.CallContract(ctx, ethereum.CallMsg{To: &pos.Token, Data: allowData}, nil)
+	if err != nil || len(out) < 32 || new(big.Int).SetBytes(out[:32]).Cmp(sellAmt) < 0 {
+		return nil // not yet approved; skip without false alarm
+	}
+	var (
+		toAddr   common.Address
+		calldata []byte
+	)
+	switch pos.Platform {
+	case types.PlatformPancakeV2:
+		toAddr = chainabi.PancakeV2RouterAddr
+		calldata, err = chainabi.PancakeV2RouterABI.Pack(
+			"swapExactTokensForETHSupportingFeeOnTransferTokens",
+			sellAmt, big.NewInt(0),
+			[]common.Address{pos.Token, chainabi.WBNBAddr},
+			walletAddr, big.NewInt(time.Now().Add(90*time.Second).Unix()),
+		)
+	case types.PlatformPancakeV3:
+		toAddr = chainabi.PancakeV3SmartRouterAddr
+		fee := pos.V3Fee
+		if fee == 0 {
+			fee = 2500
+		}
+		calldata, err = chainabi.PancakeV3RouterABI.Pack("exactInputSingle", v3ExactInputSingleParams{
+			TokenIn: pos.Token, TokenOut: chainabi.WBNBAddr,
+			Fee: big.NewInt(int64(fee)), Recipient: walletAddr,
+			AmountIn: sellAmt, AmountOutMinimum: big.NewInt(0), SqrtPriceLimitX96: big.NewInt(0),
+		})
+	default:
+		return nil
+	}
+	if err != nil {
+		return nil
+	}
+	_, simErr := e.httpClient.CallContract(ctx, ethereum.CallMsg{
+		From: walletAddr, To: &toAddr, Gas: cfg.SellGasLimit, Data: calldata,
+	}, nil)
+	if simErr != nil && isEVMRevertError(simErr) {
+		return simErr
+	}
+	return nil
 }
 
 func (e *Executor) erc20Balance(ctx context.Context, token, holder common.Address) (*big.Int, error) {

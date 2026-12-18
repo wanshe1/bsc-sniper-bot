@@ -359,6 +359,8 @@
   </div>
   <div class="header-right">
     <span class="pill" id="modeBadge">模式加载中...</span>
+    <span class="pill" id="txGuardBadge">TxGuard: --</span>
+    <button class="btn btn-outline btn-xs" id="resetGuardBtn" style="display:none;" onclick="resetTxGuard()">重置熔断</button>
     <span class="pill" id="rpcPoolBadge">RPC池: --</span>
     <span class="pill">区块高度: <strong id="headBlock">--</strong></span>
     <span class="pill">钱包: <strong id="walletAddr">未配置私钥</strong> (<strong id="walletBal">0.0000</strong> BNB)</span>
@@ -606,16 +608,28 @@
             <input type="password" id="cfg_private_key" placeholder="输入私钥切换实盘" />
           </div>
           <div class="form-row">
-            <label>单笔自动买入金额 (BNB)</label>
-            <input type="number" step="0.005" id="cfg_buy_bnb" />
+            <label>单笔买入 BNB (默认 / 追热 / 毕业, 0=同默认)</label>
+            <div style="display:flex;gap:5px;">
+              <input type="number" step="0.005" id="cfg_buy_bnb" style="width:62px;" title="默认单笔买入 BNB" />
+              <input type="number" step="0.005" id="cfg_hot_buy_bnb" style="width:55px;" title="HOT_LEADER 专属买入 BNB (0=同默认)" />
+              <input type="number" step="0.005" id="cfg_grad_buy_bnb" style="width:55px;" title="GRADUATION_80 专属买入 BNB (0=同默认)" />
+            </div>
           </div>
           <div class="form-row">
-            <label>最大滑点容忍 (bps, 1200=12%)</label>
-            <input type="number" step="50" id="cfg_slippage" />
+            <label>最大滑点 (bps) / Gas倍率 / 上限(Gwei)</label>
+            <div style="display:flex;gap:5px;">
+              <input type="number" step="50" id="cfg_slippage" style="width:62px;" title="最大滑点容忍 (bps, 1200=12%)" />
+              <input type="number" step="0.05" id="cfg_gas_mult" style="width:55px;" title="Gas 竞价倍率" />
+              <input type="number" step="0.1" id="cfg_max_gas_gwei" style="width:55px;" title="Gas 价格硬上限 (Gwei)" />
+            </div>
           </div>
           <div class="form-row">
-            <label>Gas 竞价倍率 (如 1.15)</label>
-            <input type="number" step="0.05" id="cfg_gas_mult" />
+            <label>TxGuard: 日Gas上限(BNB) / 连败熔断 / 笔/分</label>
+            <div style="display:flex;gap:5px;">
+              <input type="number" step="0.001" id="cfg_guard_daily_gas" style="width:66px;" title="每日全局 Gas 硬上限 (BNB)" />
+              <input type="number" step="1" id="cfg_guard_reverts" style="width:48px;" title="10分钟内连续链上 revert 熔断阈值" />
+              <input type="number" step="1" id="cfg_guard_rpm" style="width:48px;" title="每60秒最大实盘广播笔数" />
+            </div>
           </div>
           <div class="form-row">
             <label>买入后自动预授权 (Pre-Approve)</label>
@@ -729,8 +743,11 @@
             <input type="number" step="0.01" id="cfg_flap_grad_min" />
           </div>
           <div class="form-row">
-            <label>Flap 最高买卖税上限 (bps, 500=5%)</label>
-            <input type="number" step="100" id="cfg_flap_tax" />
+            <label>Flap 最高买税 / 卖税上限 (bps, 500=5%)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="number" step="50" id="cfg_flap_btax" style="width:80px;" title="最高买税 bps" />
+              <input type="number" step="50" id="cfg_flap_stax" style="width:80px;" title="最高卖税 bps" />
+            </div>
           </div>
           <div class="form-row">
             <label>强制要求 IPFS 社交链接 / 最低评分</label>
@@ -820,7 +837,7 @@
             <input type="checkbox" id="cfg_tg_on" />
           </div>
           <div class="form-row">
-            <input type="text" id="cfg_tg_token" placeholder="Telegram Bot Token" style="flex:1;" />
+            <input type="password" id="cfg_tg_token" placeholder="Bot Token (留空或 ******** 保持不变)" style="flex:1;" />
             <input type="text" id="cfg_tg_chat" placeholder="Chat ID" style="width:130px;" />
           </div>
         </div>
@@ -1010,18 +1027,33 @@ function copyCA(text, ev) {
   document.body.removeChild(ta);
 }
 
+function safeHex(a) {
+  const s = String(a ?? '');
+  return /^0x[0-9a-fA-F]{6,64}$/.test(s) ? s : '';
+}
+function safeURL(u) {
+  const s = String(u ?? '');
+  return /^https?:\/\//i.test(s) ? escHtml(s) : '';
+}
+function numOr(id, fallback, isInt = false) {
+  const raw = document.getElementById(id).value;
+  const v = isInt ? parseInt(raw, 10) : parseFloat(raw);
+  return Number.isFinite(v) ? v : fallback;
+}
 function tokenCellHTML(symbol, token) {
-  const gmgn = `https://gmgn.ai/bsc/token/${token}`;
+  const addr = safeHex(token);
+  const gmgn = `https://gmgn.ai/bsc/token/${encodeURIComponent(addr || String(token ?? ''))}`;
+  const sym = escHtml(symbol || '-');
   return `<div style="display:flex;flex-direction:column;gap:2px;">
     <div style="display:flex;align-items:center;gap:6px;">
       <a href="${gmgn}" target="_blank" rel="noopener" title="点击打开 GMGN 查看实时 K 线" style="color:var(--text);font-weight:700;display:inline-flex;align-items:center;gap:4px;">
-        <span>${symbol || '-'}</span>
+        <span>${sym}</span>
         <span style="font-size:11px;padding:1px 5px;border-radius:4px;background:rgba(14,203,129,0.16);color:var(--green);border:1px solid rgba(14,203,129,0.35);">📈K线</span>
       </a>
     </div>
     <div style="display:flex;align-items:center;gap:6px;font-size:11px;">
-      <a href="${gmgn}" target="_blank" rel="noopener" title="跳转 GMGN K线 (${token})" style="color:var(--muted);">${shortAddr(token)} ↗</a>
-      <span style="cursor:pointer;color:var(--accent);" title="复制合约地址" onclick="copyCA('${token}', event)">📋复制</span>
+      <a href="${gmgn}" target="_blank" rel="noopener" title="跳转 GMGN K线 (${escHtml(token)})" style="color:var(--muted);">${escHtml(shortAddr(token))} ↗</a>
+      <span style="cursor:pointer;color:var(--accent);" title="复制合约地址" data-ca="${escHtml(addr || token)}" onclick="copyCA(this.dataset.ca, event)">📋复制</span>
     </div>
   </div>`;
 }
@@ -1066,17 +1098,32 @@ async function refreshOverview() {
     }
 
     document.getElementById('headBlock').textContent = d.head_block || '--';
+    if (d.tx_guard) {
+      const tg = d.tx_guard;
+      const gb = document.getElementById('txGuardBadge');
+      const rbBtn = document.getElementById('resetGuardBtn');
+      const gasTxt = `${(tg.daily_gas_spent_bnb || 0).toFixed(4)}/${(tg.max_daily_gas_bnb || 0).toFixed(3)} BNB`;
+      if (tg.circuit_tripped) {
+        gb.textContent = `TxGuard 熔断: ${tg.trip_reason || 'TRIPPED'} (${gasTxt})`;
+        gb.className = 'pill badge-live';
+        rbBtn.style.display = 'inline-block';
+      } else {
+        gb.textContent = `TxGuard Gas ${gasTxt} | 60s:${tg.recent_tx_last_60s || 0}/${tg.max_tx_per_minute || 6} | 连败:${tg.consec_reverts || 0}/${tg.max_consec_reverts || 3}`;
+        gb.className = 'pill';
+        rbBtn.style.display = (tg.daily_gas_spent_bnb >= (tg.max_daily_gas_bnb || 0.005) * 0.9) ? 'inline-block' : 'none';
+      }
+    }
     if (d.rpc_pool) {
       const rp = d.rpc_pool;
-      document.getElementById('rpcPoolBadge').innerHTML = `RPC池: <strong class="pos-green">${rp.healthy_nodes}/${rp.total_nodes}</strong> (${rp.best_latency_ms || '--'}ms)`;
+      document.getElementById('rpcPoolBadge').innerHTML = `RPC池: <strong class="pos-green">${Number(rp.healthy_nodes) || 0}/${Number(rp.total_nodes) || 0}</strong> (${Number(rp.best_latency_ms) || '--'}ms)`;
       const rb = document.getElementById('rpcNodesBody');
       if (rb && rp.nodes) {
         rb.innerHTML = rp.nodes.map((n, idx) => `<tr>
-          <td>${idx === 0 ? '⚡ ' : ''}${n.url}</td>
+          <td>${idx === 0 ? '⚡ ' : ''}${escHtml(n.url)}</td>
           <td>${n.healthy ? '<span class="tag tag-pass">在线优选</span>' : (n.in_cooldown ? '<span class="tag badge-dry">限流冷却中</span>' : '<span class="tag tag-reject">离线/落后</span>')}</td>
-          <td><strong>${n.latency_ms} ms</strong></td>
-          <td>${n.head_block || '-'}</td>
-          <td>${n.success_count} / <span style="color:${n.fail_count>0?'var(--amber)':'var(--muted)'}">${n.fail_count}</span></td>
+          <td><strong>${Number(n.latency_ms) || 0} ms</strong></td>
+          <td>${Number(n.head_block) || '-'}</td>
+          <td>${Number(n.success_count) || 0} / <span style="color:${n.fail_count>0?'var(--amber)':'var(--muted)'}">${Number(n.fail_count) || 0}</span></td>
         </tr>`).join('');
       }
     }
@@ -1129,13 +1176,15 @@ function renderOpenPositions(list) {
   tbody.innerHTML = list.map(p => {
     const pnlCls = p.last_pnl_pct >= 0 ? 'pos-green' : 'neg-red';
     const platCls = p.platform === 'FLAP' ? 'tag-flap' : (p.platform === 'FOURMEME' ? 'tag-fm' : 'tag-pcs');
-    const gmgn = `https://gmgn.ai/bsc/token/${p.token}`;
-    const flapUrl = `https://flap.sh/bnb/${p.token}`;
-    const fmUrl = `https://four.meme/token/${p.token}`;
-    const scan = `https://bscscan.com/token/${p.token}`;
+    const addrEnc = encodeURIComponent(safeHex(p.token) || String(p.token ?? ''));
+    const gmgn = `https://gmgn.ai/bsc/token/${addrEnc}`;
+    const flapUrl = `https://flap.sh/bnb/${addrEnc}`;
+    const fmUrl = `https://four.meme/token/${addrEnc}`;
+    const scan = `https://bscscan.com/token/${addrEnc}`;
+    const pid = escHtml(p.id);
     return `<tr>
       <td>${tokenCellHTML(p.symbol, p.token)}</td>
-      <td><span class="tag ${platCls}">${p.platform}</span><br/><span style="font-size:11px;color:var(--muted);">${p.strategy}</span></td>
+      <td><span class="tag ${platCls}">${escHtml(p.platform)}</span><br/><span style="font-size:11px;color:var(--muted);">${escHtml(p.strategy)}</span></td>
       <td>${p.dry_run ? '<span class="tag badge-dry">模拟</span>' : '<span class="tag badge-live">实盘</span>'}</td>
       <td>${p.initial_cost_bnb.toFixed(4)}</td>
       <td>${p.realized_bnb.toFixed(4)}</td>
@@ -1152,9 +1201,9 @@ function renderOpenPositions(list) {
       </td>
       <td>
         <div style="display:flex;gap:5px;">
-          <button class="btn btn-outline btn-xs" onclick="sellPos('${p.id}', 0.5, false)">卖50%</button>
-          <button class="btn btn-primary btn-xs" onclick="sellPos('${p.id}', 1.0, false)">全平</button>
-          <button class="btn btn-red btn-xs" onclick="sellPos('${p.id}', 1.0, true)">强平</button>
+          <button class="btn btn-outline btn-xs" data-pid="${pid}" onclick="sellPos(this.dataset.pid, 0.5, false)">卖50%</button>
+          <button class="btn btn-primary btn-xs" data-pid="${pid}" onclick="sellPos(this.dataset.pid, 1.0, false)">全平</button>
+          <button class="btn btn-red btn-xs" data-pid="${pid}" onclick="sellPos(this.dataset.pid, 1.0, true)">强平</button>
         </div>
       </td>
     </tr>`;
@@ -1175,20 +1224,21 @@ function renderRadar(items) {
     const metric = (s.platform === 'FLAP' || s.platform === 'FOURMEME')
       ? `进度 ${(s.flap_progress * 100).toFixed(1)}% (${(r.liquidity_bnb || 0).toFixed(2)} BNB)`
       : `池子 ${(r.liquidity_bnb || 0).toFixed(2)} BNB`;
+    const addrEnc = encodeURIComponent(safeHex(s.token) || String(s.token ?? ''));
     const reason = it.action === 'BOUGHT' ? '风控通过已买入' : (r.reject_reason || it.action);
     return `<tr>
       <td>${fmtTime(it.timestamp)}</td>
       <td>${tokenCellHTML(s.symbol, s.token)}</td>
-      <td><span class="tag ${platCls}">${s.platform}</span> <span style="font-size:11px;color:var(--muted);">${s.strategy}</span></td>
+      <td><span class="tag ${platCls}">${escHtml(s.platform)}</span> <span style="font-size:11px;color:var(--muted);">${escHtml(s.strategy)}</span></td>
       <td>${metric}</td>
       <td>${((r.buy_tax_bps || 0)/100).toFixed(1)}% / ${((r.sell_tax_bps || 0)/100).toFixed(1)}%</td>
-      <td><strong>${r.score || 0}</strong></td>
-      <td><span class="tag ${actCls}">${it.action}</span> <span style="font-size:12px;color:var(--muted);">${reason}</span></td>
-      <td>${r.eval_latency_ms || 0}ms</td>
+      <td><strong>${Number(r.score) || 0}</strong></td>
+      <td><span class="tag ${actCls}">${escHtml(it.action)}</span> <span style="font-size:12px;color:var(--muted);">${escHtml(reason)}</span></td>
+      <td>${Number(r.eval_latency_ms) || 0}ms</td>
       <td>
         <div style="display:flex;gap:5px;">
-          <a class="btn btn-outline btn-xs" href="https://gmgn.ai/bsc/token/${s.token}" target="_blank" rel="noopener" style="color:var(--green);text-decoration:none;">📈 K线</a>
-          <button class="btn btn-outline btn-xs" onclick="quickFillInspect('${s.token}')">体检/买</button>
+          <a class="btn btn-outline btn-xs" href="https://gmgn.ai/bsc/token/${addrEnc}" target="_blank" rel="noopener" style="color:var(--green);text-decoration:none;">📈 K线</a>
+          <button class="btn btn-outline btn-xs" data-ca="${escHtml(safeHex(s.token) || s.token)}" onclick="quickFillInspect(this.dataset.ca)">体检/买</button>
         </div>
       </td>
     </tr>`;
@@ -1205,17 +1255,17 @@ function renderTrades(list) {
     const isBuy = t.side === 'BUY';
     const sideBadge = isBuy ? '<span class="tag tag-pass">买入 BUY</span>' : '<span class="tag tag-pcs">卖出 SELL</span>';
     const txCell = t.tx_hash && !t.tx_hash.startsWith('0xdryrun') && !t.tx_hash.startsWith('0xstrict') && !t.tx_hash.startsWith('0xrugged')
-      ? `<a href="https://bscscan.com/tx/${t.tx_hash}" target="_blank">${shortAddr(t.tx_hash)}</a>`
-      : `<span style="color:var(--muted);font-size:11px;">${t.tx_hash || '-'}</span>`;
+      ? `<a href="https://bscscan.com/tx/${encodeURIComponent(safeHex(t.tx_hash) || t.tx_hash)}" target="_blank">${escHtml(shortAddr(t.tx_hash))}</a>`
+      : `<span style="color:var(--muted);font-size:11px;">${escHtml(t.tx_hash || '-')}</span>`;
     const pnlTxt = isBuy ? '-' : `<span class="${t.pnl_pct >= 0 ? 'pos-green' : 'neg-red'}">${t.pnl_pct >= 0 ? '+' : ''}${t.pnl_pct.toFixed(1)}%</span>`;
     return `<tr>
       <td>${fmtTime(t.timestamp)}</td>
       <td>${sideBadge}</td>
       <td>${t.dry_run ? '模拟' : '实盘'}</td>
       <td>${tokenCellHTML(t.symbol, t.token)}</td>
-      <td>${t.platform}</td>
+      <td>${escHtml(t.platform)}</td>
       <td>${t.amount_bnb.toFixed(4)} BNB</td>
-      <td>${t.reason || '-'}</td>
+      <td>${escHtml(t.reason || '-')}</td>
       <td>${pnlTxt}</td>
       <td>${txCell}</td>
     </tr>`;
@@ -1262,34 +1312,35 @@ async function inspectManualToken() {
     const s = d.signal;
     const r = d.report;
     const passBadge = r.passed
-      ? `<span class="tag tag-pass">安全通过 (评分 ${r.score}/100)</span>`
-      : `<span class="tag tag-reject">风控警告: ${r.reject_reason || '未达标'} (评分 ${r.score}/100)</span>`;
+      ? `<span class="tag tag-pass">安全通过 (评分 ${Number(r.score)||0}/100)</span>`
+      : `<span class="tag tag-reject">风控警告: ${escHtml(r.reject_reason || '未达标')} (评分 ${Number(r.score)||0}/100)</span>`;
+    const addrEnc = encodeURIComponent(safeHex(s.token) || String(s.token ?? ''));
 
     box.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
         <div>
-          <strong style="font-size:16px;">${s.symbol} (${s.name || ''})</strong>
-          <span class="tag tag-flap" style="margin-left:8px;">${s.platform}</span>
+          <strong style="font-size:16px;">${escHtml(s.symbol)} (${escHtml(s.name || '')})</strong>
+          <span class="tag tag-flap" style="margin-left:8px;">${escHtml(s.platform)}</span>
           ${passBadge}
         </div>
         <div style="font-size:12px;">
-          <a href="https://gmgn.ai/bsc/token/${s.token}" target="_blank">GMGN K线</a> ·
-          <a href="https://flap.sh/bnb/${s.token}" target="_blank">Flap.sh</a> ·
-          <a href="https://bscscan.com/address/${s.token}" target="_blank">BscScan</a>
+          <a href="https://gmgn.ai/bsc/token/${addrEnc}" target="_blank">GMGN K线</a> ·
+          <a href="https://flap.sh/bnb/${addrEnc}" target="_blank">Flap.sh</a> ·
+          <a href="https://bscscan.com/address/${addrEnc}" target="_blank">BscScan</a>
         </div>
       </div>
       <div class="inspect-grid">
         <div class="inspect-item"><span>能否正常买 / 卖</span><strong class="${r.can_buy && r.can_sell ? 'pos-green' : 'neg-red'}">${r.can_buy ? '可买 ✅' : '禁买 ❌'} / ${r.can_sell ? '可卖 ✅' : '貔貅禁卖 ❌'}</strong></div>
         <div class="inspect-item"><span>实测买税 / 卖税</span><strong>${(r.buy_tax_bps/100).toFixed(2)}% / ${(r.sell_tax_bps/100).toFixed(2)}%</strong></div>
         <div class="inspect-item"><span>池子储备 / 流动性</span><strong>${r.liquidity_bnb.toFixed(3)} BNB ${s.platform==='FLAP' ? `(进度 ${(s.flap_progress*100).toFixed(1)}%)` : ''}</strong></div>
-        <div class="inspect-item"><span>买卖 Gas 消耗</span><strong>${r.buy_gas || '-'} / ${r.sell_gas || '-'}</strong></div>
+        <div class="inspect-item"><span>买卖 Gas 消耗</span><strong>${Number(r.buy_gas) || '-'} / ${Number(r.sell_gas) || '-'}</strong></div>
         <div class="inspect-item"><span>LP 锁池 / 池内代币占比</span><strong>${r.lp_burned_pct.toFixed(1)}% / ${(r.pool_token_share_pct||0).toFixed(1)}%</strong></div>
-        <div class="inspect-item"><span>预估可买数量 (${d.buy_bnb} BNB)</span><strong>${(d.quoted_tokens || 0).toFixed(2)} ${s.symbol} (${r.eval_latency_ms}ms)</strong></div>
+        <div class="inspect-item"><span>预估可买数量 (${Number(d.buy_bnb)||0} BNB)</span><strong>${(d.quoted_tokens || 0).toFixed(2)} ${escHtml(s.symbol)} (${Number(r.eval_latency_ms)||0}ms)</strong></div>
       </div>
-      ${(r.warnings && r.warnings.length) ? `<div style="margin-top:8px;font-size:12px;color:#fbbf24;">⚠️ 提示: ${r.warnings.join(' | ')}</div>` : ''}
+      ${(r.warnings && r.warnings.length) ? `<div style="margin-top:8px;font-size:12px;color:#fbbf24;">⚠️ 提示: ${escHtml(r.warnings.join(' | '))}</div>` : ''}
     `;
   } catch (e) {
-    box.innerHTML = `<span class="neg-red">检测失败: ${e.message}</span>`;
+    box.innerHTML = `<span class="neg-red">检测失败: ${escHtml(e.message)}</span>`;
   } finally {
     btn.disabled = false;
     btn.textContent = '立即风控体检';
@@ -1335,6 +1386,17 @@ async function sellPos(position_id, ratio, emergency) {
   }
 }
 
+async function resetTxGuard() {
+  const resetDailyGas = confirm('是否同时清零今日已消耗 Gas 计数？\n（确定 = 解除熔断并清零日 Gas；取消 = 仅解除熔断/连败计数）');
+  try {
+    await api('/api/guard/reset', { method: 'POST', body: JSON.stringify({ reset_daily_gas: resetDailyGas }) });
+    showToast('TxGuard 熔断状态已重置');
+    refreshOverview();
+  } catch (e) {
+    showToast('重置失败: ' + e.message, true);
+  }
+}
+
 async function resetDryRun() {
   if (!confirm('确认清空所有模拟盘测试持仓与模拟交易记录吗？（实盘持仓不受影响）')) return;
   try {
@@ -1353,8 +1415,14 @@ async function loadConfig() {
     document.getElementById('cfg_dry_run').checked = c.execution.dry_run;
     document.getElementById('cfg_private_key').value = c.execution.private_key || '';
     document.getElementById('cfg_buy_bnb').value = c.execution.buy_amount_bnb;
+    document.getElementById('cfg_hot_buy_bnb').value = c.execution.hot_leader_buy_bnb ?? 0;
+    document.getElementById('cfg_grad_buy_bnb').value = c.execution.grad_buy_bnb ?? 0;
     document.getElementById('cfg_slippage').value = c.execution.max_slippage_bps;
     document.getElementById('cfg_gas_mult').value = c.execution.gas_price_multiplier;
+    document.getElementById('cfg_max_gas_gwei').value = c.execution.max_gas_gwei ?? 5.0;
+    document.getElementById('cfg_guard_daily_gas').value = c.execution.max_daily_gas_bnb ?? 0.005;
+    document.getElementById('cfg_guard_reverts').value = c.execution.max_consec_reverts ?? 3;
+    document.getElementById('cfg_guard_rpm').value = c.execution.max_live_tx_per_minute ?? 6;
     document.getElementById('cfg_pre_approve').checked = c.execution.pre_approve;
 
     document.getElementById('cfg_max_pos').value = c.position.max_open_positions;
@@ -1389,7 +1457,8 @@ async function loadConfig() {
     document.getElementById('cfg_flap_min_res').value = c.flap.risk.min_reserve_bnb ?? 3.5;
     document.getElementById('cfg_flap_min_age').value = c.flap.early_momentum.min_token_age_seconds ?? 25;
     document.getElementById('cfg_flap_pure_bnb').checked = c.flap.risk.pure_bnb_only !== false;
-    document.getElementById('cfg_flap_tax').value = c.flap.risk.max_sell_tax_bps;
+    document.getElementById('cfg_flap_btax').value = c.flap.risk.max_buy_tax_bps;
+    document.getElementById('cfg_flap_stax').value = c.flap.risk.max_sell_tax_bps;
     document.getElementById('cfg_flap_soc').checked = c.flap.risk.require_socials;
     document.getElementById('cfg_flap_score').value = c.flap.risk.min_score;
 
@@ -1436,95 +1505,111 @@ async function saveConfig() {
 
   c.execution.dry_run = document.getElementById('cfg_dry_run').checked;
   c.execution.private_key = document.getElementById('cfg_private_key').value.trim();
-  c.execution.buy_amount_bnb = parseFloat(document.getElementById('cfg_buy_bnb').value);
-  c.execution.max_slippage_bps = parseInt(document.getElementById('cfg_slippage').value, 10);
-  c.execution.gas_price_multiplier = parseFloat(document.getElementById('cfg_gas_mult').value);
+  c.execution.buy_amount_bnb = numOr('cfg_buy_bnb', c.execution.buy_amount_bnb);
+  c.execution.hot_leader_buy_bnb = numOr('cfg_hot_buy_bnb', 0);
+  c.execution.grad_buy_bnb = numOr('cfg_grad_buy_bnb', 0);
+  c.execution.max_slippage_bps = numOr('cfg_slippage', c.execution.max_slippage_bps, true);
+  c.execution.gas_price_multiplier = numOr('cfg_gas_mult', c.execution.gas_price_multiplier);
+  c.execution.max_gas_gwei = numOr('cfg_max_gas_gwei', 5.0);
+  c.execution.max_daily_gas_bnb = numOr('cfg_guard_daily_gas', 0.005);
+  c.execution.max_consec_reverts = numOr('cfg_guard_reverts', 3, true);
+  c.execution.max_live_tx_per_minute = numOr('cfg_guard_rpm', 6, true);
   c.execution.pre_approve = document.getElementById('cfg_pre_approve').checked;
 
-  c.position.max_open_positions = parseInt(document.getElementById('cfg_max_pos').value, 10);
-  c.position.symbol_cooldown_minutes = parseInt(document.getElementById('cfg_sym_cd').value, 10) || 0;
-  c.position.tp0_pct = parseFloat(document.getElementById('cfg_tp0_pct').value) || 0;
-  c.position.tp0_sell_ratio = parseFloat(document.getElementById('cfg_tp0_ratio').value) || 0;
-  c.position.tp1_pct = parseFloat(document.getElementById('cfg_tp1_pct').value);
-  c.position.tp1_sell_ratio = parseFloat(document.getElementById('cfg_tp1_ratio').value);
-  c.position.tp2_pct = parseFloat(document.getElementById('cfg_tp2_pct').value);
-  c.position.hard_stop_loss_pct = parseFloat(document.getElementById('cfg_sl_pct').value);
-  c.position.breakeven_activate_pct = parseFloat(document.getElementById('cfg_be_act').value) || 0;
-  c.position.breakeven_floor_pct = parseFloat(document.getElementById('cfg_be_floor').value) || 0;
-  c.position.trailing_activate_pct = parseFloat(document.getElementById('cfg_trail_act').value);
-  c.position.trailing_drawdown_pct = parseFloat(document.getElementById('cfg_trail_dd').value);
-  c.position.max_hold_minutes = parseInt(document.getElementById('cfg_hold_min').value, 10);
-  { const v = parseInt(document.getElementById('cfg_hard_hold_min').value, 10); c.position.hard_max_hold_minutes = isNaN(v) ? 20 : v; }
-  c.position.emergency_lp_drop_pct = parseFloat(document.getElementById('cfg_lp_drop').value);
-  c.position.flap_reserve_drop_pct = parseFloat(document.getElementById('cfg_flap_drop').value) || 32;
-  { const v = parseFloat(document.getElementById('cfg_curve_single_sell').value); c.position.curve_single_sell_exit_pct = isNaN(v) ? 15 : v; }
-  { const v = parseFloat(document.getElementById('cfg_curve_burst_sell').value); c.position.curve_burst_sell_exit_pct = isNaN(v) ? 18 : v; }
-  c.position.daily_take_profit_bnb = parseFloat(document.getElementById('cfg_daily_tp').value) || 0;
-  c.position.daily_max_loss_bnb = parseFloat(document.getElementById('cfg_daily_sl').value) || 0;
+  c.position.max_open_positions = numOr('cfg_max_pos', c.position.max_open_positions, true);
+  c.position.symbol_cooldown_minutes = numOr('cfg_sym_cd', 0, true);
+  c.position.tp0_pct = numOr('cfg_tp0_pct', 0);
+  c.position.tp0_sell_ratio = numOr('cfg_tp0_ratio', 0);
+  c.position.tp1_pct = numOr('cfg_tp1_pct', c.position.tp1_pct);
+  c.position.tp1_sell_ratio = numOr('cfg_tp1_ratio', c.position.tp1_sell_ratio);
+  c.position.tp2_pct = numOr('cfg_tp2_pct', c.position.tp2_pct);
+  c.position.hard_stop_loss_pct = numOr('cfg_sl_pct', c.position.hard_stop_loss_pct);
+  c.position.breakeven_activate_pct = numOr('cfg_be_act', 0);
+  c.position.breakeven_floor_pct = numOr('cfg_be_floor', 0);
+  c.position.trailing_activate_pct = numOr('cfg_trail_act', c.position.trailing_activate_pct);
+  c.position.trailing_drawdown_pct = numOr('cfg_trail_dd', c.position.trailing_drawdown_pct);
+  c.position.max_hold_minutes = numOr('cfg_hold_min', c.position.max_hold_minutes, true);
+  c.position.hard_max_hold_minutes = numOr('cfg_hard_hold_min', 20, true);
+  c.position.emergency_lp_drop_pct = numOr('cfg_lp_drop', c.position.emergency_lp_drop_pct);
+  c.position.flap_reserve_drop_pct = numOr('cfg_flap_drop', 0);
+  c.position.curve_single_sell_exit_pct = numOr('cfg_curve_single_sell', 15);
+  c.position.curve_burst_sell_exit_pct = numOr('cfg_curve_burst_sell', 18);
+  c.position.daily_take_profit_bnb = numOr('cfg_daily_tp', 0);
+  c.position.daily_max_loss_bnb = numOr('cfg_daily_sl', 0);
 
   c.flap.enabled = document.getElementById('cfg_flap_on').checked;
   c.flap.early_momentum.enabled = document.getElementById('cfg_flap_early_on').checked;
   c.flap.graduation_snipe.enabled = document.getElementById('cfg_flap_grad_on').checked;
-  c.flap.early_momentum.min_progress = parseFloat(document.getElementById('cfg_flap_pmin').value);
-  c.flap.early_momentum.max_progress = parseFloat(document.getElementById('cfg_flap_pmax').value);
-  c.flap.early_momentum.min_unique_buyers = parseInt(document.getElementById('cfg_flap_buyers').value, 10);
-  c.flap.early_momentum.min_net_inflow_bnb = parseFloat(document.getElementById('cfg_flap_inflow').value);
-  c.flap.graduation_snipe.min_progress = parseFloat(document.getElementById('cfg_flap_grad_min').value);
-  c.flap.risk.min_reserve_bnb = parseFloat(document.getElementById('cfg_flap_min_res').value) || 0;
-  c.flap.early_momentum.min_token_age_seconds = parseInt(document.getElementById('cfg_flap_min_age').value, 10) || 0;
+  c.flap.early_momentum.min_progress = numOr('cfg_flap_pmin', c.flap.early_momentum.min_progress);
+  c.flap.early_momentum.max_progress = numOr('cfg_flap_pmax', c.flap.early_momentum.max_progress);
+  c.flap.early_momentum.min_unique_buyers = numOr('cfg_flap_buyers', c.flap.early_momentum.min_unique_buyers, true);
+  c.flap.early_momentum.min_net_inflow_bnb = numOr('cfg_flap_inflow', c.flap.early_momentum.min_net_inflow_bnb);
+  c.flap.graduation_snipe.min_progress = numOr('cfg_flap_grad_min', c.flap.graduation_snipe.min_progress);
+  c.flap.risk.min_reserve_bnb = numOr('cfg_flap_min_res', 0);
+  c.flap.early_momentum.min_token_age_seconds = numOr('cfg_flap_min_age', 0, true);
   c.flap.risk.pure_bnb_only = document.getElementById('cfg_flap_pure_bnb').checked;
-  const ftax = parseInt(document.getElementById('cfg_flap_tax').value, 10);
-  c.flap.risk.max_buy_tax_bps = ftax;
-  c.flap.risk.max_sell_tax_bps = ftax;
+  c.flap.risk.max_buy_tax_bps = numOr('cfg_flap_btax', c.flap.risk.max_buy_tax_bps, true);
+  c.flap.risk.max_sell_tax_bps = numOr('cfg_flap_stax', c.flap.risk.max_sell_tax_bps, true);
   c.flap.risk.require_socials = document.getElementById('cfg_flap_soc').checked;
-  c.flap.risk.min_score = parseInt(document.getElementById('cfg_flap_score').value, 10);
+  c.flap.risk.min_score = numOr('cfg_flap_score', c.flap.risk.min_score, true);
 
   if (c.fourmeme) {
     c.fourmeme.enabled = document.getElementById('cfg_fm_on').checked;
     c.fourmeme.early_momentum.enabled = document.getElementById('cfg_fm_early_on').checked;
     c.fourmeme.graduation_snipe.enabled = document.getElementById('cfg_fm_grad_on').checked;
-    c.fourmeme.early_momentum.min_progress = parseFloat(document.getElementById('cfg_fm_pmin').value) || 0.15;
-    c.fourmeme.risk.min_reserve_bnb = parseFloat(document.getElementById('cfg_fm_min_res').value) || 3.0;
+    c.fourmeme.early_momentum.min_progress = numOr('cfg_fm_pmin', c.fourmeme.early_momentum.min_progress);
+    c.fourmeme.risk.min_reserve_bnb = numOr('cfg_fm_min_res', 0);
     c.fourmeme.risk.pure_bnb_only = document.getElementById('cfg_fm_pure_bnb').checked;
   }
   if (c.hot_chase) {
     c.hot_chase.enabled = document.getElementById('cfg_hot_on').checked;
     c.hot_chase.inner_leader.enabled = document.getElementById('cfg_hot_inner_on').checked;
     c.hot_chase.outer_trend.enabled = document.getElementById('cfg_hot_outer_on').checked;
-    c.hot_chase.exit.tp1_pct = parseFloat(document.getElementById('cfg_hot_tp1').value) || 25;
-    c.hot_chase.exit.tp2_pct = parseFloat(document.getElementById('cfg_hot_tp2').value) || 45;
-    c.hot_chase.exit.hard_stop_loss_pct = parseFloat(document.getElementById('cfg_hot_sl').value) || -12;
+    c.hot_chase.exit.tp1_pct = numOr('cfg_hot_tp1', 0);
+    c.hot_chase.exit.tp2_pct = numOr('cfg_hot_tp2', 0);
+    c.hot_chase.exit.hard_stop_loss_pct = numOr('cfg_hot_sl', c.hot_chase.exit.hard_stop_loss_pct);
   }
 
   c.pancake.enabled = document.getElementById('cfg_pcs_on').checked;
   c.pancake.risk.skip_launchpad_graduated = document.getElementById('cfg_pcs_skip_grad').checked;
-  c.pancake.risk.min_liquidity_bnb = parseFloat(document.getElementById('cfg_pcs_liq').value);
-  c.pancake.risk.min_lp_burned_pct = parseFloat(document.getElementById('cfg_pcs_lpburn').value) || 0;
-  c.pancake.risk.min_pool_token_share_pct = parseFloat(document.getElementById('cfg_pcs_poolshare').value) || 0;
-  c.pancake.risk.max_buy_tax_bps = parseInt(document.getElementById('cfg_pcs_btax').value, 10);
-  c.pancake.risk.max_sell_tax_bps = parseInt(document.getElementById('cfg_pcs_stax').value, 10);
+  c.pancake.risk.min_liquidity_bnb = numOr('cfg_pcs_liq', c.pancake.risk.min_liquidity_bnb);
+  c.pancake.risk.min_lp_burned_pct = numOr('cfg_pcs_lpburn', 0);
+  c.pancake.risk.min_pool_token_share_pct = numOr('cfg_pcs_poolshare', 0);
+  c.pancake.risk.max_buy_tax_bps = numOr('cfg_pcs_btax', c.pancake.risk.max_buy_tax_bps, true);
+  c.pancake.risk.max_sell_tax_bps = numOr('cfg_pcs_stax', c.pancake.risk.max_sell_tax_bps, true);
   c.pancake.risk.reject_mintable = document.getElementById('cfg_pcs_mint').checked;
   c.pancake.risk.reject_blacklist = document.getElementById('cfg_pcs_bl').checked;
-  c.pancake.risk.min_score = parseInt(document.getElementById('cfg_pcs_score').value, 10);
+  c.pancake.risk.min_score = numOr('cfg_pcs_score', c.pancake.risk.min_score, true);
 
   c.telegram.enabled = document.getElementById('cfg_tg_on').checked;
   c.telegram.bot_token = document.getElementById('cfg_tg_token').value.trim();
   c.telegram.chat_id = document.getElementById('cfg_tg_chat').value.trim();
   const prpc = document.getElementById('cfg_primary_rpc').value.trim();
-  if (prpc) c.network.http_rpc = prpc;
+  c.network.http_rpc = prpc || 'https://bsc-rpc.publicnode.com';
 
   if (!c.execution.dry_run && !confirm('⚠️ 警告：你即将开启【实盘真金交易模式 (LIVE)】，机器人将使用热钱包真实 BNB 自动下单买卖！确认继续吗？')) {
     return;
   }
 
   try {
-    await api('/api/config', { method: 'POST', body: JSON.stringify(c) });
-    showToast('配置已保存并热更新生效！');
+    const res = await api('/api/config', { method: 'POST', body: JSON.stringify(c) });
+    showToast(res.warning ? res.warning : '配置已保存并热更新生效！', !!res.warning);
     await loadConfig();
     refreshOverview();
   } catch (e) {
     showToast('保存失败: ' + e.message, true);
   }
+}
+
+function makeLogNode(l) {
+  const div = document.createElement('div');
+  let cls = 'log-line';
+  if (l.includes('[BUY ') || l.includes('[Risk-PASS]')) cls += ' buy';
+  else if (l.includes('[SELL ')) cls += ' sell';
+  else if (l.includes('ERROR') || l.includes('FATAL') || l.includes('WARN') || l.includes('CRITICAL')) cls += ' err';
+  div.className = cls;
+  div.textContent = l;
+  return div;
 }
 
 function startLogStream() {
@@ -1535,7 +1620,24 @@ function startLogStream() {
       const ln = JSON.parse(ev.data);
       logBuffer.push(ln);
       if (logBuffer.length > 350) logBuffer.shift();
-      renderLogs();
+      const kw = document.getElementById('logFilter').value.trim().toLowerCase();
+      if (!kw || ln.toLowerCase().includes(kw)) {
+        const box = document.getElementById('logConsole');
+        box.appendChild(makeLogNode(ln));
+        while (box.childElementCount > 350) box.removeChild(box.firstElementChild);
+        if (document.getElementById('autoScrollLog').checked) {
+          box.scrollTop = box.scrollHeight;
+        }
+      }
+    } catch (_) {}
+  };
+  logStream.onerror = async () => {
+    try {
+      const auth = await fetch('/api/auth-check').then(r => r.json());
+      if (auth.requires_password && !auth.authorized) {
+        logStream.close();
+        document.getElementById('loginModal').style.display = 'flex';
+      }
     } catch (_) {}
   };
 }
@@ -1544,14 +1646,10 @@ function renderLogs() {
   const kw = document.getElementById('logFilter').value.trim().toLowerCase();
   const box = document.getElementById('logConsole');
   const filtered = kw ? logBuffer.filter(l => l.toLowerCase().includes(kw)) : logBuffer;
-  box.innerHTML = filtered.map(l => {
-    let cls = 'log-line';
-    if (l.includes('[BUY ') || l.includes('[Risk-PASS]')) cls += ' buy';
-    else if (l.includes('[SELL ')) cls += ' sell';
-    else if (l.includes('ERROR') || l.includes('FATAL') || l.includes('WARN')) cls += ' err';
-    const esc = l.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-    return `<div class="${cls}">${esc}</div>`;
-  }).join('');
+  const frag = document.createDocumentFragment();
+  for (const l of filtered) frag.appendChild(makeLogNode(l));
+  box.innerHTML = '';
+  box.appendChild(frag);
   if (document.getElementById('autoScrollLog').checked) {
     box.scrollTop = box.scrollHeight;
   }

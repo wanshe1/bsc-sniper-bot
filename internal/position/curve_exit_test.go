@@ -180,3 +180,18 @@ func TestSellFailCountPersistenceAndTxGuardBackoff(t *testing.T) {
 		t.Fatalf("expected 3rd failure after restart to auto-close position")
 	}
 }
+
+func TestCleanupClosedLockedClearsMaps(t *testing.T) {
+	token := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	pos := &types.Position{ID: "cl-1", Token: token, Symbol: "CL", Status: types.PositionOpen, InitialCostBNB: 0.02}
+	m := newTestManager(config.PositionConfig{}, pos)
+	m.dataDir = t.TempDir()
+	m.lpDropCount = map[string]int{"cl-1": 1}
+	m.sellWin[token] = []sellTick{{ts: time.Now(), bnb: 0.1}}
+	m.lastUrgentEval[token] = time.Now()
+	m.forceExit[token] = "TEST"
+	m.markClosed(pos, "DONE")
+	if len(m.sellWin) != 0 || len(m.lastUrgentEval) != 0 || len(m.forceExit) != 0 || len(m.lpDropCount) != 0 {
+		t.Fatalf("expected closed position tracking maps cleaned up")
+	}
+}

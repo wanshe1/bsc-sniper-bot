@@ -124,3 +124,19 @@ func TestPoolLiveEthGetLogs(t *testing.T) {
 	}
 	t.Logf("live rpcpool FilterLogs OK (head=%d, logs=%d, bestRegular=%s)", head, len(logs), pool.Snapshot().BestURL)
 }
+
+func TestMergeEndpointsNoAliasAndCurated(t *testing.T) {
+	orig := make([]string, 1, 4)
+	orig[0] = "https://custom.example"
+	merged := mergeEndpoints(orig, DefaultBSCHTTPRPCs)
+	if len(merged) != 1 || merged[0] != "https://custom.example" {
+		t.Fatalf("expected curated list without defaults, got %v", merged)
+	}
+	if len(orig) != 1 || cap(orig) != 4 {
+		t.Fatalf("caller slice mutated unexpectedly")
+	}
+	def := mergeEndpoints(nil, DefaultBSCHTTPRPCs)
+	if len(def) != len(DefaultBSCHTTPRPCs) {
+		t.Fatalf("expected defaults when urls empty, got %d", len(def))
+	}
+}

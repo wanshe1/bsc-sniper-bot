@@ -72,16 +72,25 @@ func NewPancakeMonitor(
 }
 
 func (m *PancakeMonitor) Start(ctx context.Context) {
-	if !m.cfg.Enabled || (!m.cfg.EnableV2 && !m.cfg.EnableV3) {
-		log.Println("[PancakeMonitor] Disabled in config")
-		return
-	}
-	go m.gcLoop(ctx)
-	if len(m.wssURLs) > 0 {
-		go m.runWSSWithFallback(ctx)
-	} else {
-		go m.runHTTPPoller(ctx)
-	}
+	go func() {
+		for {
+			c := m.getConfig()
+			if c.Enabled && (c.EnableV2 || c.EnableV3) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+		}
+		go m.gcLoop(ctx)
+		if len(m.wssURLs) > 0 {
+			m.runWSSWithFallback(ctx)
+		} else {
+			m.runHTTPPoller(ctx)
+		}
+	}()
 }
 
 func (m *PancakeMonitor) gcLoop(ctx context.Context) {
@@ -108,13 +117,14 @@ func (m *PancakeMonitor) gcLoop(ctx context.Context) {
 }
 
 func (m *PancakeMonitor) watchedAddressesAndTopics() ([]common.Address, []common.Hash) {
+	c := m.getConfig()
 	var addrs []common.Address
 	var topics []common.Hash
-	if m.cfg.EnableV2 {
+	if c.EnableV2 {
 		addrs = append(addrs, chainabi.PancakeV2FactoryAddr)
 		topics = append(topics, chainabi.TopicPancakeV2PairCreated)
 	}
-	if m.cfg.EnableV3 {
+	if c.EnableV3 {
 		addrs = append(addrs, chainabi.PancakeV3FactoryAddr)
 		topics = append(topics, chainabi.TopicPancakeV3PoolCreated)
 	}
@@ -122,12 +132,22 @@ func (m *PancakeMonitor) watchedAddressesAndTopics() ([]common.Address, []common
 }
 
 func (m *PancakeMonitor) runWSSWithFallback(ctx context.Context) {
-	addrs, topics := m.watchedAddressesAndTopics()
 	wssIdx := 0
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		c := m.getConfig()
+		if !c.Enabled || (!c.EnableV2 && !c.EnableV3) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			continue
+		}
+		addrs, topics := m.watchedAddressesAndTopics()
+		subV2, subV3 := c.EnableV2, c.EnableV3
 		targetWSS := m.wssURLs[wssIdx%len(m.wssURLs)]
 		wssIdx++
 
@@ -155,7 +175,7 @@ func (m *PancakeMonitor) runWSSWithFallback(ctx context.Context) {
 			pcancel()
 			continue
 		}
-		log.Printf("[PancakeMonitor] Connected via WSS (%s, V2=%v, V3=%v)", targetWSS, m.cfg.EnableV2, m.cfg.EnableV3)
+		log.Printf("[PancakeMonitor] Connected via WSS (%s, V2=%v, V3=%v)", targetWSS, subV2, subV3)
 
 		var lastHead uint64
 		watchdog := time.NewTicker(60 * time.Second)
@@ -168,6 +188,15 @@ func (m *PancakeMonitor) runWSSWithFallback(ctx context.Context) {
 				wssClient.Close()
 				return
 			case <-watchdog.C:
+				cur := m.getConfig()
+				if !cur.Enabled || cur.EnableV2 != subV2 || cur.EnableV3 != subV3 {
+					log.Printf("[PancakeMonitor] Config changed (enabled=%v, V2=%v, V3=%v), refreshing WSS subscription", cur.Enabled, cur.EnableV2, cur.EnableV3)
+					watchdog.Stop()
+					sub.Unsubscribe()
+					wssClient.Close()
+					broken = true
+					continue
+				}
 				pctx, pcancel := context.WithTimeout(ctx, 4*time.Second)
 				bn, perr := wssClient.BlockNumber(pctx)
 				pcancel()
@@ -211,27 +240,39 @@ func (m *PancakeMonitor) runHTTPPoller(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			addrs, topics = m.watchedAddressesAndTopics()
+			if len(addrs) == 0 {
+				continue
+			}
 			head, err := m.httpClient.BlockNumber(ctx)
 			if err != nil || head <= lastBlock {
 				continue
 			}
 			from := lastBlock + 1
-			if head-from > 40 {
-				from = head - 40
+			if head-from > 160 {
+				log.Printf("[WARN] [PancakeMonitor] HTTP poller lagging %d blocks, skipping to head-160", head-from)
+				from = head - 160
 			}
-			query := ethereum.FilterQuery{
-				FromBlock: new(big.Int).SetUint64(from),
-				ToBlock:   new(big.Int).SetUint64(head),
-				Addresses: addrs,
-				Topics:    [][]common.Hash{topics},
-			}
-			logs, err := m.httpClient.FilterLogs(ctx, query)
-			if err != nil {
-				continue
-			}
-			lastBlock = head
-			for _, lg := range logs {
-				m.handleLog(ctx, lg)
+			for from <= head {
+				to := from + 39
+				if to > head {
+					to = head
+				}
+				query := ethereum.FilterQuery{
+					FromBlock: new(big.Int).SetUint64(from),
+					ToBlock:   new(big.Int).SetUint64(to),
+					Addresses: addrs,
+					Topics:    [][]common.Hash{topics},
+				}
+				logs, err := m.httpClient.FilterLogs(ctx, query)
+				if err != nil {
+					break
+				}
+				lastBlock = to
+				for _, lg := range logs {
+					m.handleLog(ctx, lg)
+				}
+				from = to + 1
 			}
 		}
 	}

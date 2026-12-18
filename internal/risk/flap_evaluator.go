@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -23,7 +24,7 @@ var flapSystemCreators = map[common.Address]bool{
 	chainabi.ZeroAddr:       true,
 	chainabi.FlapPortalAddr: true,
 	common.HexToAddress("0x90497450f2a706f1951b5bdda52B4E5d16f34C06"): true, // Flap Official VaultPortal
-	common.HexToAddress("0x1de460f363AF910f51726DEf188F9004276Bf4bc"): true, // Flap Official Launchpad Proxy
+	// NOTE: 0x1de460f363AF910f51726DEf188F9004276Bf4bc removed — observed acting as a bump/wash-bot on Nova/TurkeyCoin.
 }
 
 type FlapEvaluator struct {
@@ -327,6 +328,10 @@ func (e *FlapEvaluator) fetchIPFSSocials(ctx context.Context, meta string) []str
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("[WARN] IPFS metadata HTTP %d for %s", resp.StatusCode, cid)
+		return nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 	if err != nil {
 		return nil

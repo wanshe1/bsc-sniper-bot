@@ -4,8 +4,10 @@ package journal
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -86,8 +88,27 @@ func Init(dataDir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	pruneOldFiles(dir, 30)
 	global.Store(&Journal{dir: dir})
 	return nil
+}
+
+func pruneOldFiles(dir string, keepDays int) {
+	cutoff := time.Now().In(cst).AddDate(0, 0, -keepDays).Format("2006-01-02")
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if !strings.HasSuffix(n, ".jsonl") {
+			continue
+		}
+		day := strings.TrimSuffix(n, ".jsonl")
+		if len(day) == 10 && day < cutoff {
+			_ = os.Remove(filepath.Join(dir, n))
+		}
+	}
 }
 
 func Day(t time.Time) string { return t.In(cst).Format("2006-01-02") }
@@ -125,7 +146,9 @@ func (j *Journal) write(v any, t time.Time) {
 		}
 		j.f, j.day = f, d
 	}
-	_, _ = j.f.Write(append(b, '\n'))
+	if _, err := j.f.Write(append(b, '\n')); err != nil {
+		log.Printf("[WARN] Journal write failed (%s): %v", d, err)
+	}
 }
 
 // Record persists a dropped signal and returns its ID (used to attach a later Outcome). Returns "" if journal disabled.
@@ -237,15 +260,15 @@ func Report(day string, recentLimit int, onlyStage string) DayReport {
 	rep.Available = true
 	rep.Days = listDays(j.dir)
 
-	j.mu.Lock() // block writers so we never read a half-written line
-	f, err := os.Open(filepath.Join(j.dir, day+".jsonl"))
+	j.mu.Lock() // hold lock only while copying file bytes so writers aren't stalled during JSON parsing
+	rawBytes, err := os.ReadFile(filepath.Join(j.dir, day+".jsonl"))
+	j.mu.Unlock()
 	if err != nil {
-		j.mu.Unlock()
 		return rep
 	}
 	entries := make([]Entry, 0, 2048)
 	outcomes := make(map[string]Outcome)
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(rawBytes))
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := sc.Bytes()
@@ -268,8 +291,6 @@ func Report(day string, recentLimit int, onlyStage string) DayReport {
 			}
 		}
 	}
-	_ = f.Close()
-	j.mu.Unlock()
 
 	rep.Total = len(entries)
 	// Outcome stats are token-level: the same token may be re-checked up to 4 times, so per (stage,code)

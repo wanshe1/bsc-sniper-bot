@@ -82,7 +82,7 @@ contract HoneypotInspector {
 
     function _safeApprove(address token, address spender, uint256 value) internal returns (bool) {
         (bool ok, bytes memory data) = token.call(abi.encodeWithSelector(0x095ea7b3, spender, value));
-        return ok && (data.length == 0 || abi.decode(data, (bool)));
+        return ok && (data.length == 0 || (data.length >= 32 && abi.decode(data, (bool))));
     }
 
     function inspectV2(

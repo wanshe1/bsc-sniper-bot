@@ -260,6 +260,34 @@ func (p *PancakeEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal)
 			rep.Score -= 20
 			rep.Warnings = append(rep.Warnings, "Owner can reclaim ownership")
 		}
+		if gpInfo.CannotSellAll {
+			rep.RejectReason = "GOPLUS_CANNOT_SELL_ALL"
+			return rep
+		}
+		if gpInfo.TransferPausable {
+			rep.RejectReason = "GOPLUS_TRANSFER_PAUSABLE"
+			return rep
+		}
+		if gpInfo.SelfDestruct {
+			rep.RejectReason = "GOPLUS_SELFDESTRUCT"
+			return rep
+		}
+		if gpInfo.HiddenOwner {
+			rep.Score -= 15
+			rep.Warnings = append(rep.Warnings, "Hidden owner detected")
+		}
+		if gpInfo.IsProxy {
+			rep.Score -= 12
+			rep.Warnings = append(rep.Warnings, "Upgradeable proxy contract")
+		}
+		if gpInfo.IsAntiWhale {
+			rep.Score -= 5
+			rep.Warnings = append(rep.Warnings, "Anti-whale restriction enabled")
+		}
+		if gpInfo.ExternalCall {
+			rep.Score -= 10
+			rep.Warnings = append(rep.Warnings, "External call in token logic")
+		}
 		if gpInfo.IsOpenSource {
 			rep.Score += 10
 		} else {
@@ -270,16 +298,30 @@ func (p *PancakeEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal)
 		rep.Warnings = append(rep.Warnings, "GoPlus not indexed yet (relied on atomic EVM sim)")
 	}
 
-	// Mandatory LP Lock/Burn Gate for wild PancakeSwap V2 pools (blocks 0% LP burn rug farms)
+	// Mandatory LP Lock/Burn Gate for wild PancakeSwap V2 pools (and V3 when GoPlus explicitly reports lock%)
 	if sig.Platform == types.PlatformPancakeV2 && !sig.IsFlapGraduated && cfg.MinLPBurnedPct > 0 {
 		if rep.LPBurnedPct < cfg.MinLPBurnedPct {
 			rep.RejectReason = fmt.Sprintf("UNLOCKED_LP_RUG_RISK(locked=%.1f%% < %.0f%%)", rep.LPBurnedPct, cfg.MinLPBurnedPct)
 			return rep
 		}
+	} else if sig.Platform == types.PlatformPancakeV3 && !sig.IsFlapGraduated && cfg.MinLPBurnedPct > 0 {
+		if gpInfo != nil && gpInfo.Found {
+			if rep.LPBurnedPct < cfg.MinLPBurnedPct {
+				rep.RejectReason = fmt.Sprintf("UNLOCKED_V3_LP_RISK(locked=%.1f%% < %.0f%%)", rep.LPBurnedPct, cfg.MinLPBurnedPct)
+				return rep
+			}
+		} else {
+			rep.Score -= 10
+			rep.Warnings = append(rep.Warnings, "V3 LP lock status unverified")
+		}
 	}
 
-	// Mandatory Pool Circulating Supply Share Gate (blocks pre-minted insider bags, airdrops & unknown launchpad dumps like SUNAI)
-	if sig.Strategy == types.StrategyPancakeNewPool && cfg.MinPoolTokenSharePct > 0 && poolTokenSharePct > 0 {
+	// Mandatory Pool Circulating Supply Share Gate (fail-closed if RPC couldn't read pool/supply share)
+	if sig.Strategy == types.StrategyPancakeNewPool && cfg.MinPoolTokenSharePct > 0 {
+		if poolTokenSharePct <= 0 {
+			rep.RejectReason = "POOL_SHARE_QUERY_FAILED"
+			return rep
+		}
 		if poolTokenSharePct < cfg.MinPoolTokenSharePct {
 			rep.RejectReason = fmt.Sprintf("OUTSIDE_INSIDER_SUPPLY(pool_holds=%.1f%% < %.0f%%)", poolTokenSharePct, cfg.MinPoolTokenSharePct)
 			return rep
@@ -304,9 +346,9 @@ func (p *PancakeEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal)
 	} else if liqBNB >= 10 {
 		rep.Score += 6
 	}
-	if lpBurnedPct >= 90 {
+	if rep.LPBurnedPct >= 90 {
 		rep.Score += 12
-	} else if lpBurnedPct >= 50 {
+	} else if rep.LPBurnedPct >= 50 {
 		rep.Score += 6
 	}
 
@@ -323,14 +365,23 @@ func (p *PancakeEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal)
 }
 
 func (p *PancakeEvaluator) QueryPoolWBNB(ctx context.Context, pool common.Address) float64 {
-	if pool == chainabi.ZeroAddr {
-		return 0
-	}
-	bal, err := p.erc20BalanceOf(ctx, chainabi.WBNBAddr, pool)
+	v, err := p.QueryPoolWBNBChecked(ctx, pool)
 	if err != nil {
 		return 0
 	}
-	return chainabi.WeiToBNB(bal)
+	return v
+}
+
+// QueryPoolWBNBChecked distinguishes a real 0-BNB drained pool from a transient RPC error.
+func (p *PancakeEvaluator) QueryPoolWBNBChecked(ctx context.Context, pool common.Address) (float64, error) {
+	if pool == chainabi.ZeroAddr {
+		return 0, fmt.Errorf("zero pool address")
+	}
+	bal, err := p.erc20BalanceOf(ctx, chainabi.WBNBAddr, pool)
+	if err != nil {
+		return 0, err
+	}
+	return chainabi.WeiToBNB(bal), nil
 }
 
 // QuickSimCheck runs an atomic eth_call stateOverride buy+sell simulation to detect mid-hold delayed honeypots or dynamic tax hikes.

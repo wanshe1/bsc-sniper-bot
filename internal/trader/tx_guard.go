@@ -20,6 +20,8 @@ const (
 	txGuardFileName = "tx_guard.json"
 )
 
+var guardCST = time.FixedZone("CST", 8*3600)
+
 // TxGuardStatus is the JSON snapshot exposed in /api/overview.
 type TxGuardStatus struct {
 	DayKey           string     `json:"day_key"`
@@ -55,6 +57,13 @@ type txGuard struct {
 	mu        sync.Mutex
 	statePath string
 	state     txGuardState
+	onTrip    func(reason string)
+}
+
+func (g *txGuard) SetOnTrip(fn func(reason string)) {
+	g.mu.Lock()
+	g.onTrip = fn
+	g.mu.Unlock()
 }
 
 func newTxGuard(dataDir string) *txGuard {
@@ -101,7 +110,7 @@ func effectiveGuardLimits(maxDailyGas float64, maxConsecReverts, maxPerMin int) 
 }
 
 func (g *txGuard) rotateAndPruneLocked(now time.Time) {
-	day := now.Format("2006-01-02")
+	day := now.In(guardCST).Format("2006-01-02")
 	if g.state.DayKey != day {
 		g.state.DayKey = day
 		g.state.DailyGasSpentBNB = 0
@@ -182,13 +191,16 @@ func (g *txGuard) Settle(now time.Time, reservedGasBNB, actualGasBNB float64, br
 	dailyRevertCap := maxConsec * 2
 
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	var tripAlert string
 	g.rotateAndPruneLocked(now)
 
 	if !broadcasted {
 		g.state.DailyGasSpentBNB -= reservedGasBNB
 		if g.state.DailyGasSpentBNB < 0 {
 			g.state.DailyGasSpentBNB = 0
+		}
+		if g.state.DailyTxCount > 0 {
+			g.state.DailyTxCount--
 		}
 	} else if gotReceipt {
 		g.state.DailyGasSpentBNB += (actualGasBNB - reservedGasBNB)
@@ -208,12 +220,14 @@ func (g *txGuard) Settle(now time.Time, reservedGasBNB, actualGasBNB float64, br
 				g.state.CircuitTripped = true
 				g.state.TripReason = fmt.Sprintf("CONSEC_REVERTS(%d consecutive on-chain reverts within 10m)", g.state.ConsecReverts)
 				g.state.TrippedAt = &t
+				tripAlert = g.state.TripReason
 				log.Printf("[CRITICAL] [TxGuard] Global live circuit breaker TRIPPED: %s", g.state.TripReason)
 			} else if g.state.DailyRevertCount >= dailyRevertCap {
 				t := now
 				g.state.CircuitTripped = true
 				g.state.TripReason = fmt.Sprintf("DAILY_REVERT_CAP(%d on-chain reverts today >= %d)", g.state.DailyRevertCount, dailyRevertCap)
 				g.state.TrippedAt = &t
+				tripAlert = g.state.TripReason
 				log.Printf("[CRITICAL] [TxGuard] Global live circuit breaker TRIPPED: %s", g.state.TripReason)
 			}
 		}
@@ -221,7 +235,12 @@ func (g *txGuard) Settle(now time.Time, reservedGasBNB, actualGasBNB float64, br
 		g.state.ConsecReverts = 0
 	}
 
+	onTrip := g.onTrip
 	g.saveLocked()
+	g.mu.Unlock()
+	if tripAlert != "" && onTrip != nil {
+		onTrip(tripAlert)
+	}
 }
 
 func (g *txGuard) Reset(resetDailyGas bool) {
@@ -237,7 +256,7 @@ func (g *txGuard) Reset(resetDailyGas bool) {
 		g.state.DailyGasSpentBNB = 0
 		g.state.DailyTxCount = 0
 		g.state.DailyRevertCount = 0
-		g.state.DayKey = time.Now().Format("2006-01-02")
+		g.state.DayKey = time.Now().In(guardCST).Format("2006-01-02")
 	}
 	g.saveLocked()
 	log.Printf("[TxGuard] Reset executed (resetDailyGas=%v)", resetDailyGas)

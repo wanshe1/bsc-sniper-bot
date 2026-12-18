@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
 
@@ -144,21 +145,29 @@ func (e *FourMemeEvaluator) QueryTokenInfo(ctx context.Context, token common.Add
 	}, nil
 }
 
-// QueryTokenTaxBps checks if a Four.meme token is a TaxToken (exposes feeRate() in bps). Non-tax tokens revert -> 0.
-func (e *FourMemeEvaluator) QueryTokenTaxBps(ctx context.Context, token common.Address) uint64 {
+// QueryTokenTaxBps checks if a Four.meme token is a TaxToken (exposes feeRate() in bps).
+// Non-tax tokens revert on feeRate() -> returns (0, nil). Transport/RPC errors return non-nil error (fail-closed).
+func (e *FourMemeEvaluator) QueryTokenTaxBps(ctx context.Context, token common.Address) (uint64, error) {
 	data, err := chainabi.FourMemeTaxTokenABI.Pack("feeRate")
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	out, err := e.ethClient.CallContract(ctx, ethereum.CallMsg{To: &token, Data: data}, nil)
-	if err != nil || len(out) < 32 {
-		return 0
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "revert") || strings.Contains(low, "invalid opcode") || strings.Contains(low, "execution aborted") {
+			return 0, nil // standard non-tax token without feeRate()
+		}
+		return 0, err
+	}
+	if len(out) < 32 {
+		return 0, nil
 	}
 	v := new(big.Int).SetBytes(out[:32])
 	if v.Cmp(big.NewInt(10000)) > 0 {
-		return 0
+		return 0, fmt.Errorf("invalid feeRate %s", v.String())
 	}
-	return v.Uint64()
+	return v.Uint64(), nil
 }
 
 // QueryPancakeV2Pair resolves the PancakeSwap V2 WBNB pair for a graduated Four.meme token.
@@ -201,6 +210,7 @@ func (e *FourMemeEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal
 		info        *chainabi.FourMemeTokenInfo
 		infoErr     error
 		tokenTaxBps uint64
+		taxErr      error
 		creatorTxs  uint64
 		wg          sync.WaitGroup
 	)
@@ -216,7 +226,7 @@ func (e *FourMemeEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal
 		defer wg.Done()
 		cctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 		defer cancel()
-		tokenTaxBps = e.QueryTokenTaxBps(cctx, sig.Token)
+		tokenTaxBps, taxErr = e.QueryTokenTaxBps(cctx, sig.Token)
 	}()
 
 	if sig.Creator != chainabi.ZeroAddr {
@@ -238,6 +248,12 @@ func (e *FourMemeEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal
 		rep.CanBuy = false
 		rep.CanSell = false
 		rep.RejectReason = fmt.Sprintf("FOURMEME_STATE_QUERY_FAILED: %v", infoErr)
+		return rep
+	}
+	if taxErr != nil {
+		rep.CanBuy = false
+		rep.CanSell = false
+		rep.RejectReason = fmt.Sprintf("FOURMEME_TAX_QUERY_FAILED: %v", taxErr)
 		return rep
 	}
 
