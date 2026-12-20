@@ -37,6 +37,30 @@ type SellResult struct {
 	TxHash      string
 }
 
+// ReceiptTimeoutError is returned when a live transaction was already broadcast but its receipt
+// did not arrive within the synchronous wait window. Callers MUST treat the tx as in-flight
+// (never blindly retry/re-buy) and reconcile it asynchronously via ReconcileBuyReceipt / ReconcileSellReceipt.
+type ReceiptTimeoutError struct {
+	TxHash         string
+	ReservedGasBNB float64
+	GasPrice       *big.Int
+	IsBuy          bool
+	BuyBNB         float64
+	BuyBalBefore   *big.Int
+	TxMinOut       *big.Int
+	Token          common.Address
+	Spender        common.Address
+	Platform       types.Platform
+	PreApprove     bool
+	SellAmount     *big.Int
+	QuotedT0       *big.Int
+	BNBBefore      *big.Int
+}
+
+func (e *ReceiptTimeoutError) Error() string {
+	return fmt.Sprintf("timeout waiting receipt for %s", e.TxHash)
+}
+
 type WalletStatus struct {
 	DryRun        bool    `json:"dry_run"`
 	StrictSim     bool    `json:"strict_sim"`
@@ -631,6 +655,22 @@ func (e *Executor) ExecuteBuyWithSlippage(ctx context.Context, sig *types.TokenS
 
 	txHash, receipt, err := e.sendAndConfirm(ctx, toAddr, buyWei, calldata, cfg.BuyGasLimit, true)
 	if err != nil {
+		var te *ReceiptTimeoutError
+		if errors.As(err, &te) {
+			te.IsBuy = true
+			te.BuyBNB = buyBNB
+			if balBefore != nil {
+				te.BuyBalBefore = new(big.Int).Set(balBefore)
+			} else {
+				te.BuyBalBefore = big.NewInt(0)
+			}
+			te.TxMinOut = new(big.Int).Set(txMinOut)
+			te.Token = sig.Token
+			te.Spender = spender
+			te.Platform = sig.Platform
+			te.PreApprove = cfg.PreApprove
+			return nil, te
+		}
 		return nil, err
 	}
 	if receipt.Status != ethtypes.ReceiptStatusSuccessful {
@@ -880,6 +920,20 @@ func (e *Executor) ExecuteSell(
 	txHash, receipt, err := e.sendAndConfirmLocked(ctx, toAddr, big.NewInt(0), calldata, cfg.SellGasLimit, true)
 	if err != nil {
 		e.txMu.Unlock()
+		var te *ReceiptTimeoutError
+		if errors.As(err, &te) {
+			te.IsBuy = false
+			te.Token = pos.Token
+			te.Platform = pos.Platform
+			te.SellAmount = new(big.Int).Set(sellAmount)
+			if quotedT0 != nil {
+				te.QuotedT0 = new(big.Int).Set(quotedT0)
+			}
+			if bBeforeErr == nil && bnbBefore != nil {
+				te.BNBBefore = new(big.Int).Set(bnbBefore)
+			}
+			return nil, te
+		}
 		return nil, err
 	}
 	if receipt.Status != ethtypes.ReceiptStatusSuccessful {
@@ -1122,7 +1176,11 @@ func (e *Executor) sendAndConfirmLocked(
 		select {
 		case <-waitCtx.Done():
 			e.resetNonce()
-			return txHash.Hex(), nil, fmt.Errorf("timeout waiting receipt for %s", txHash.Hex())
+			return txHash.Hex(), nil, &ReceiptTimeoutError{
+				TxHash:         txHash.Hex(),
+				ReservedGasBNB: reservedGasBNB,
+				GasPrice:       new(big.Int).Set(gasPrice),
+			}
 		case <-ticker.C:
 			rec, err := e.httpClient.TransactionReceipt(waitCtx, txHash)
 			if err == nil && rec != nil {
@@ -1239,6 +1297,176 @@ func (e *Executor) PreCheckLiveSell(ctx context.Context, pos *types.Position, se
 		return simErr
 	}
 	return nil
+}
+
+func (e *Executor) waitDelayedReceipt(ctx context.Context, txHash common.Hash) (*ethtypes.Receipt, error) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		rec, err := e.httpClient.TransactionReceipt(ctx, txHash)
+		if err == nil && rec != nil {
+			return rec, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (e *Executor) receiptGasBNB(rec *ethtypes.Receipt, fallbackGP *big.Int) float64 {
+	if rec == nil {
+		return 0
+	}
+	effGP := rec.EffectiveGasPrice
+	if effGP == nil || effGP.Sign() <= 0 {
+		effGP = fallbackGP
+	}
+	if effGP == nil || effGP.Sign() <= 0 {
+		return 0
+	}
+	return chainabi.WeiToBNB(new(big.Int).Mul(effGP, new(big.Int).SetUint64(rec.GasUsed)))
+}
+
+// ReconcileBuyReceipt polls for a late buy receipt and reconciles TxGuard + token balance.
+// Returned status is one of "confirmed", "reverted", or "pending".
+func (e *Executor) ReconcileBuyReceipt(ctx context.Context, te *ReceiptTimeoutError) (string, *BuyResult, error) {
+	if te == nil || te.TxHash == "" {
+		return "pending", nil, errors.New("empty timeout error")
+	}
+	e.cfgMu.RLock()
+	cfg := e.cfg
+	walletAddr := e.walletAddr
+	e.cfgMu.RUnlock()
+
+	rec, err := e.waitDelayedReceipt(ctx, common.HexToHash(te.TxHash))
+	if err != nil {
+		return "pending", nil, err
+	}
+	reverted := rec.Status != ethtypes.ReceiptStatusSuccessful
+	gasBNB := e.receiptGasBNB(rec, te.GasPrice)
+	if e.guard != nil {
+		e.guard.ReconcileDelayed(time.Now(), te.ReservedGasBNB, gasBNB, reverted, cfg.MaxConsecReverts)
+	}
+	if reverted {
+		return "reverted", nil, nil
+	}
+
+	balBefore := te.BuyBalBefore
+	if balBefore == nil {
+		balBefore = big.NewInt(0)
+	}
+	var received *big.Int
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(500 * time.Millisecond)
+		}
+		bctx, bcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		balAfter, bErr := e.erc20Balance(bctx, te.Token, walletAddr)
+		bcancel()
+		if bErr != nil {
+			continue
+		}
+		if diff := new(big.Int).Sub(balAfter, balBefore); diff.Sign() > 0 {
+			received = diff
+			break
+		}
+	}
+	if received == nil || received.Sign() <= 0 {
+		if te.TxMinOut != nil && te.TxMinOut.Sign() > 0 {
+			received = new(big.Int).Set(te.TxMinOut)
+		} else {
+			received = big.NewInt(0)
+		}
+		log.Printf("[WARN] Delayed buy balance lag for %s, falling back to txMinOut=%s", te.Token.Hex(), received.String())
+	}
+
+	if te.PreApprove && received.Sign() > 0 {
+		go func(tok, sp common.Address, amt *big.Int) {
+			actx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := e.EnsureAllowance(actx, tok, sp, amt); err != nil {
+				log.Printf("[WARN] Pre-approve after delayed buy failed for %s: %v", tok.Hex(), err)
+			} else {
+				log.Printf("[Executor] Pre-approved %s after delayed buy receipt", tok.Hex())
+			}
+		}(te.Token, te.Spender, new(big.Int).Set(received))
+	}
+
+	return "confirmed", &BuyResult{
+		TokensReceived: received,
+		CostBNB:        te.BuyBNB + gasBNB,
+		GasBNB:         gasBNB,
+		TxHash:         te.TxHash,
+	}, nil
+}
+
+// ReconcileSellReceipt polls for a late sell receipt and reconciles TxGuard + proceeds.
+// Returned status is one of "confirmed", "reverted", or "pending".
+func (e *Executor) ReconcileSellReceipt(ctx context.Context, pos *types.Position, te *ReceiptTimeoutError) (string, *SellResult, error) {
+	if te == nil || te.TxHash == "" {
+		return "pending", nil, errors.New("empty timeout error")
+	}
+	e.cfgMu.RLock()
+	cfg := e.cfg
+	walletAddr := e.walletAddr
+	e.cfgMu.RUnlock()
+
+	rec, err := e.waitDelayedReceipt(ctx, common.HexToHash(te.TxHash))
+	if err != nil {
+		return "pending", nil, err
+	}
+	reverted := rec.Status != ethtypes.ReceiptStatusSuccessful
+	gasBNB := e.receiptGasBNB(rec, te.GasPrice)
+	if e.guard != nil {
+		e.guard.ReconcileDelayed(time.Now(), te.ReservedGasBNB, gasBNB, reverted, cfg.MaxConsecReverts)
+	}
+	if reverted {
+		return "reverted", nil, nil
+	}
+
+	if pos != nil && pos.Platform == types.PlatformPancakeV3 {
+		wctx, wcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if wbnbBal, wErr := e.erc20Balance(wctx, chainabi.WBNBAddr, walletAddr); wErr == nil && wbnbBal.Sign() > 0 {
+			if uwData, uErr := chainabi.ERC20ABI.Pack("withdraw", wbnbBal); uErr == nil {
+				if _, uwRec, uwErr := e.sendAndConfirm(wctx, chainabi.WBNBAddr, big.NewInt(0), uwData, 90000, false); uwErr == nil && uwRec != nil {
+					gasBNB += e.receiptGasBNB(uwRec, te.GasPrice)
+				}
+			}
+		}
+		wcancel()
+	}
+
+	var bnbGot float64
+	if te.QuotedT0 != nil && te.QuotedT0.Sign() > 0 {
+		bnbGot = chainabi.WeiToBNB(te.QuotedT0) - gasBNB
+		if bnbGot < 0 {
+			bnbGot = 0
+		}
+	}
+	if te.BNBBefore != nil {
+		bctx, bcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		bnbAfter, bErr := e.httpClient.BalanceAt(bctx, walletAddr, nil)
+		bcancel()
+		if bErr == nil && bnbAfter != nil && bnbAfter.Cmp(te.BNBBefore) > 0 {
+			delta := chainabi.WeiToBNB(new(big.Int).Sub(bnbAfter, te.BNBBefore))
+			if te.QuotedT0 == nil || te.QuotedT0.Sign() == 0 || delta <= chainabi.WeiToBNB(te.QuotedT0)*1.5 {
+				bnbGot = delta
+			}
+		}
+	}
+
+	sold := te.SellAmount
+	if sold == nil {
+		sold = big.NewInt(0)
+	}
+	return "confirmed", &SellResult{
+		BNBReceived: bnbGot,
+		GasBNB:      gasBNB,
+		TokensSold:  new(big.Int).Set(sold),
+		TxHash:      te.TxHash,
+	}, nil
 }
 
 func (e *Executor) erc20Balance(ctx context.Context, token, holder common.Address) (*big.Int, error) {

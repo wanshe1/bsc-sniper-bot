@@ -243,6 +243,53 @@ func (g *txGuard) Settle(now time.Time, reservedGasBNB, actualGasBNB float64, br
 	}
 }
 
+// ReconcileDelayed updates a previously timed-out broadcast (where reservedGasBNB was held conservatively)
+// once its on-chain receipt finally arrives.
+func (g *txGuard) ReconcileDelayed(now time.Time, reservedGasBNB, actualGasBNB float64, reverted bool, cfgMaxConsecReverts int) {
+	_, maxConsec, _ := effectiveGuardLimits(0, cfgMaxConsecReverts, 0)
+	dailyRevertCap := maxConsec * 2
+
+	g.mu.Lock()
+	var tripAlert string
+	g.rotateAndPruneLocked(now)
+
+	g.state.DailyGasSpentBNB += (actualGasBNB - reservedGasBNB)
+	if g.state.DailyGasSpentBNB < 0 {
+		g.state.DailyGasSpentBNB = 0
+	}
+	if reverted {
+		g.state.DailyRevertCount++
+		g.state.ConsecReverts++
+		g.state.RecentReverts = append(g.state.RecentReverts, now.UnixMilli())
+		if !g.state.CircuitTripped {
+			if g.state.ConsecReverts >= maxConsec && len(g.state.RecentReverts) >= maxConsec {
+				t := now
+				g.state.CircuitTripped = true
+				g.state.TripReason = fmt.Sprintf("CONSEC_REVERTS(%d consecutive on-chain reverts within 10m)", g.state.ConsecReverts)
+				g.state.TrippedAt = &t
+				tripAlert = g.state.TripReason
+				log.Printf("[CRITICAL] [TxGuard] Global live circuit breaker TRIPPED (delayed receipt): %s", g.state.TripReason)
+			} else if g.state.DailyRevertCount >= dailyRevertCap {
+				t := now
+				g.state.CircuitTripped = true
+				g.state.TripReason = fmt.Sprintf("DAILY_REVERT_CAP(%d on-chain reverts today >= %d)", g.state.DailyRevertCount, dailyRevertCap)
+				g.state.TrippedAt = &t
+				tripAlert = g.state.TripReason
+				log.Printf("[CRITICAL] [TxGuard] Global live circuit breaker TRIPPED (delayed receipt): %s", g.state.TripReason)
+			}
+		}
+	} else {
+		g.state.ConsecReverts = 0
+	}
+
+	onTrip := g.onTrip
+	g.saveLocked()
+	g.mu.Unlock()
+	if tripAlert != "" && onTrip != nil {
+		onTrip(tripAlert)
+	}
+}
+
 func (g *txGuard) Reset(resetDailyGas bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

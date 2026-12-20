@@ -65,6 +65,7 @@ type Manager struct {
 	inFlightTokens     map[common.Address]bool
 	inFlightSymbols    map[string]bool
 	sellingIDs         map[string]bool
+	pendingSellIDs     map[string]bool // sells broadcast whose receipt timed out and are reconciling asynchronously
 	lastNotifiedDayKey string
 	lastUrgentEval     map[common.Address]time.Time
 	urgentEvalCh       chan common.Address
@@ -109,6 +110,7 @@ func NewManager(
 		inFlightTokens:  make(map[common.Address]bool),
 		inFlightSymbols: make(map[string]bool),
 		sellingIDs:      make(map[string]bool),
+		pendingSellIDs:  make(map[string]bool),
 		lastUrgentEval:  make(map[common.Address]time.Time),
 		urgentEvalCh:    make(chan common.Address, 32),
 		forceExit:       make(map[common.Address]string),
@@ -375,6 +377,16 @@ func (m *Manager) TryReserveOpen(token common.Address, symbol string) (func(), b
 }
 
 func (m *Manager) RegisterBuy(sig *types.TokenSignal, rep *types.RiskReport, buyRes *trader.BuyResult, dryRun bool) *types.Position {
+	if buyRes != nil && buyRes.TxHash != "" {
+		m.mu.RLock()
+		for _, existing := range m.positions {
+			if existing.BuyTxHash == buyRes.TxHash {
+				m.mu.RUnlock()
+				return existing
+			}
+		}
+		m.mu.RUnlock()
+	}
 	now := time.Now()
 	pos := &types.Position{
 		ID:               fmt.Sprintf("pos-%s-%d", sig.Token.Hex()[2:8], now.UnixMilli()),
@@ -437,6 +449,50 @@ func (m *Manager) RegisterBuy(sig *types.TokenSignal, rep *types.RiskReport, buy
 			sig.Strategy, buyRes.CostBNB, rep.Score, rep.BuyTaxBps, rep.SellTaxBps, rep.LPBurnedPct, sig.Token.Hex()),
 	)
 	return pos
+}
+
+// ReconcilePendingBuy keeps the reserved slot open & monitors a timed-out buy tx in the background.
+// If the tx later confirms on-chain, the position is automatically registered and managed by TP/SL.
+func (m *Manager) ReconcilePendingBuy(
+	sig *types.TokenSignal,
+	rep *types.RiskReport,
+	te *trader.ReceiptTimeoutError,
+	releaseSlot func(),
+	onConfirmed func(*types.Position),
+	onFailed func(string),
+) {
+	log.Printf("[CRITICAL] Buy receipt timeout for %s (%s) tx=%s — holding slot & reconciling for up to 3m (will NOT duplicate-buy)",
+		sig.Symbol, sig.Token.Hex(), te.TxHash)
+	go func() {
+		defer releaseSlot()
+		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer rcancel()
+		status, buyRes, rErr := m.executor.ReconcileBuyReceipt(rctx, te)
+		switch status {
+		case "confirmed":
+			pos := m.RegisterBuy(sig, rep, buyRes, false)
+			log.Printf("[Position] Reconciled late buy %s tx=%s cost=%.4f BNB — now managed by TP/SL!",
+				sig.Symbol, te.TxHash, buyRes.CostBNB)
+			if onConfirmed != nil {
+				onConfirmed(pos)
+			}
+		case "reverted":
+			log.Printf("[Position] Late buy receipt REVERTED on-chain for %s tx=%s", sig.Symbol, te.TxHash)
+			if onFailed != nil {
+				onFailed(fmt.Sprintf("late buy reverted on-chain: %s", te.TxHash))
+			}
+		default:
+			msg := fmt.Sprintf("buy receipt still unknown after 3m: %s (%v)", te.TxHash, rErr)
+			log.Printf("[CRITICAL] Manual check required for %s (%s): %s", sig.Symbol, sig.Token.Hex(), msg)
+			m.notifier.Send(
+				fmt.Sprintf("BUY RECEIPT TIMEOUT [%s]", sig.Symbol),
+				fmt.Sprintf("Tx %s 广播后 3 分钟仍未查到回执，已保留防重锁并释放槽位，请立即链上核对是否成交！Token: %s", te.TxHash, sig.Token.Hex()),
+			)
+			if onFailed != nil {
+				onFailed(msg)
+			}
+		}
+	}()
 }
 
 func (m *Manager) ManualSell(ctx context.Context, posID string, ratio float64, emergency bool) (*trader.SellResult, error) {
@@ -662,7 +718,7 @@ func (m *Manager) evaluateAllOpen(ctx context.Context) {
 func (m *Manager) evaluatePosition(ctx context.Context, pos *types.Position) {
 	now := time.Now()
 	m.mu.RLock()
-	if pos.Status == types.PositionClosed || m.sellingIDs[pos.ID] {
+	if pos.Status == types.PositionClosed || m.sellingIDs[pos.ID] || m.pendingSellIDs[pos.ID] {
 		m.mu.RUnlock()
 		return
 	}
@@ -1089,9 +1145,9 @@ func (m *Manager) executeExitWithResult(
 		m.mu.Unlock()
 		return nil, errors.New("position already closed")
 	}
-	if m.sellingIDs[pos.ID] {
+	if m.sellingIDs[pos.ID] || m.pendingSellIDs[pos.ID] {
 		m.mu.Unlock()
-		return nil, errors.New("sell already in progress for position")
+		return nil, errors.New("sell already in progress or awaiting receipt reconciliation")
 	}
 	m.sellingIDs[pos.ID] = true
 	posCopy := *pos
@@ -1103,15 +1159,78 @@ func (m *Manager) executeExitWithResult(
 		m.mu.Unlock()
 	}()
 
-	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 
 	res, err := m.executor.ExecuteSell(sctx, &posCopy, sellAmt, emergency)
 	if err != nil {
+		var te *trader.ReceiptTimeoutError
+		if errors.As(err, &te) {
+			m.mu.Lock()
+			if m.pendingSellIDs == nil {
+				m.pendingSellIDs = make(map[string]bool)
+			}
+			m.pendingSellIDs[pos.ID] = true
+			m.mu.Unlock()
+			log.Printf("[CRITICAL] Sell receipt timeout for %s (%s) tx=%s — reconciling for up to 3m (no duplicate sell / no fail count)",
+				pos.Symbol, reason, te.TxHash)
+			go m.reconcilePendingSell(pos, posCopy, sellAmt, closeAll, reason, te)
+			return nil, te
+		}
 		m.handleSellFailure(pos, sellAmt, reason, err)
 		return nil, err
 	}
 
+	return m.finalizeSell(pos, posCopy, sellAmt, closeAll, reason, res), nil
+}
+
+func (m *Manager) reconcilePendingSell(
+	pos *types.Position,
+	posCopy types.Position,
+	sellAmt *big.Int,
+	closeAll bool,
+	reason string,
+	te *trader.ReceiptTimeoutError,
+) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.pendingSellIDs, pos.ID)
+		m.mu.Unlock()
+	}()
+
+	rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer rcancel()
+	status, res, rErr := m.executor.ReconcileSellReceipt(rctx, &posCopy, te)
+	switch status {
+	case "confirmed":
+		log.Printf("[Position] Reconciled late sell %s tx=%s recv=%.4f BNB", pos.Symbol, te.TxHash, res.BNBReceived)
+		m.finalizeSell(pos, posCopy, sellAmt, closeAll, reason, res)
+	case "reverted":
+		log.Printf("[Position] Late sell receipt REVERTED on-chain for %s tx=%s", pos.Symbol, te.TxHash)
+		m.handleSellFailure(pos, sellAmt, reason, fmt.Errorf("sell tx reverted on-chain (delayed): %s", te.TxHash))
+	default:
+		m.mu.Lock()
+		if m.sellNextTryAt == nil {
+			m.sellNextTryAt = make(map[string]time.Time)
+		}
+		m.sellNextTryAt[pos.ID] = time.Now().Add(2 * time.Minute)
+		m.mu.Unlock()
+		log.Printf("[CRITICAL] Sell receipt still unknown after 3m for %s tx=%s (%v); paused retries 2m", pos.Symbol, te.TxHash, rErr)
+		m.notifier.Send(
+			fmt.Sprintf("SELL RECEIPT TIMEOUT [%s]", pos.Symbol),
+			fmt.Sprintf("卖出 Tx %s 广播后 3 分钟仍未查到回执，已暂停重试 2 分钟，请链上核对是否成交。", te.TxHash),
+		)
+	}
+}
+
+func (m *Manager) finalizeSell(
+	pos *types.Position,
+	posCopy types.Position,
+	sellAmt *big.Int,
+	closeAll bool,
+	reason string,
+	res *trader.SellResult,
+) *trader.SellResult {
 	m.mu.Lock()
 	delete(m.sellFailCount, pos.ID)
 	delete(m.sellNextTryAt, pos.ID)
@@ -1192,7 +1311,7 @@ func (m *Manager) executeExitWithResult(
 		fmt.Sprintf("Received: %.4f BNB | Realized: %.4f / Cost: %.4f BNB (Total PnL: %+.1f%%) | Tx: %s",
 			res.BNBReceived, pos.RealizedBNB, pos.InitialCostBNB, totalPnlPct, res.TxHash),
 	)
-	return res, nil
+	return res
 }
 
 func (m *Manager) cleanupClosedLocked(pos *types.Position) {

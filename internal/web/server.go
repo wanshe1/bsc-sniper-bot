@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -555,7 +556,7 @@ func (s *Server) handleManualBuy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 32*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
 
 	sig, rep, err := s.resolveManualSignal(ctx, common.HexToAddress(addrStr), req.Platform)
@@ -581,15 +582,46 @@ func (s *Server) handleManualBuy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("仓位风控拦截: %s", skipReason)})
 		return
 	}
-	defer releaseSlot()
 
 	buyRes, err := s.executor.ExecuteBuyCustom(ctx, sig, rep, req.AmountBNB)
 	if err != nil {
+		var te *trader.ReceiptTimeoutError
+		if errors.As(err, &te) {
+			if sig.Platform == types.PlatformFlap && s.flapMon != nil {
+				s.flapMon.MarkTokenDone(sig.Token)
+			} else if sig.Platform == types.PlatformFourMeme && s.fourMemeMon != nil {
+				s.fourMemeMon.MarkTokenDone(sig.Token)
+			}
+			rep.RejectReason = fmt.Sprintf("BUY_RECEIPT_PENDING(%s)", te.TxHash)
+			s.hub.PushSignalFeed(sig, rep, "PENDING")
+			s.posMgr.ReconcilePendingBuy(
+				sig, rep, te, releaseSlot,
+				func(_ *types.Position) {
+					repCopy := *rep
+					repCopy.RejectReason = ""
+					s.hub.PushSignalFeed(sig, &repCopy, "BOUGHT")
+				},
+				func(reason string) {
+					repCopy := *rep
+					repCopy.RejectReason = reason
+					s.hub.PushSignalFeed(sig, &repCopy, "EXEC_ERR")
+				},
+			)
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"ok":      true,
+				"pending": true,
+				"tx_hash": te.TxHash,
+				"message": fmt.Sprintf("交易已广播待确认 (%s)，后台正在自动对账入账，请勿重复点击买入！", te.TxHash),
+			})
+			return
+		}
+		releaseSlot()
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("买入执行失败: %v", err)})
 		return
 	}
 
 	pos := s.posMgr.RegisterBuy(sig, rep, buyRes, s.executor.IsDryRun())
+	releaseSlot()
 	s.hub.PushSignalFeed(sig, rep, "BOUGHT")
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -614,11 +646,21 @@ func (s *Server) handleManualSell(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 32*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
 
 	res, err := s.posMgr.ManualSell(ctx, req.PositionID, req.Ratio, req.Emergency)
 	if err != nil {
+		var te *trader.ReceiptTimeoutError
+		if errors.As(err, &te) {
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"ok":      true,
+				"pending": true,
+				"tx_hash": te.TxHash,
+				"message": fmt.Sprintf("卖单已广播待确认 (%s)，后台正在自动对账，请勿重复卖出！", te.TxHash),
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}

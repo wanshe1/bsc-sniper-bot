@@ -9,6 +9,7 @@ import (
 
 	"bsc-sniper-bot/internal/config"
 	"bsc-sniper-bot/internal/notify"
+	"bsc-sniper-bot/internal/trader"
 	"bsc-sniper-bot/internal/types"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -193,5 +194,31 @@ func TestCleanupClosedLockedClearsMaps(t *testing.T) {
 	m.markClosed(pos, "DONE")
 	if len(m.sellWin) != 0 || len(m.lastUrgentEval) != 0 || len(m.forceExit) != 0 || len(m.lpDropCount) != 0 {
 		t.Fatalf("expected closed position tracking maps cleaned up")
+	}
+}
+
+func TestRegisterBuyDedupsByTxHash(t *testing.T) {
+	token := common.HexToAddress("0x4444444444444444444444444444444444444444")
+	m := &Manager{
+		positions:       make(map[string]*types.Position),
+		sellingIDs:      make(map[string]bool),
+		pendingSellIDs:  make(map[string]bool),
+		lastUrgentEval:  make(map[common.Address]time.Time),
+		forceExit:       make(map[common.Address]string),
+		sellWin:         make(map[common.Address][]sellTick),
+		sellFailCount:   make(map[string]int),
+		sellNextTryAt:   make(map[string]time.Time),
+		lpDropCount:     make(map[string]int),
+		notifier:        notify.New(config.TelegramConfig{}),
+		dataDir:         t.TempDir(),
+	}
+	sig := &types.TokenSignal{Token: token, Symbol: "DEDUP", Platform: types.PlatformFlap, Strategy: types.StrategyFlapHotLeader}
+	rep := &types.RiskReport{Score: 85, LiquidityBNB: 6.0}
+	buyRes := &trader.BuyResult{TokensReceived: big.NewInt(1000), CostBNB: 0.03, GasBNB: 0.0001, TxHash: "0xabc123"}
+
+	p1 := m.RegisterBuy(sig, rep, buyRes, false)
+	p2 := m.RegisterBuy(sig, rep, buyRes, false)
+	if p1.ID != p2.ID || len(m.positions) != 1 {
+		t.Fatalf("expected deduplicated position on same BuyTxHash, got %d positions", len(m.positions))
 	}
 }

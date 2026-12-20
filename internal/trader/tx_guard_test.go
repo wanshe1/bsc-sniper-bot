@@ -133,3 +133,33 @@ func TestTxGuardCSTDayBoundaryAndOnTrip(t *testing.T) {
 		t.Fatalf("unexpected CST rollover state: %+v", st)
 	}
 }
+
+func TestTxGuardReconcileDelayed(t *testing.T) {
+	g := newTxGuard(t.TempDir())
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	// Broadcasted but timed out -> reserved 0.002 BNB held conservatively
+	if err := g.Reserve(t0, 0.002, 0.005, 2, 6); err != nil {
+		t.Fatalf("reserve failed: %v", err)
+	}
+	g.Settle(t0, 0.002, 0, true, false, false, 2)
+	if st := g.Status(t0, 0.005, 2, 6); math.Abs(st.DailyGasSpentBNB-0.002) > 1e-9 || st.ConsecReverts != 0 {
+		t.Fatalf("expected held reserve 0.002 and 0 reverts, got %+v", st)
+	}
+
+	// Delayed receipt confirms actual gas=0.0005, success
+	g.ReconcileDelayed(t0.Add(30*time.Second), 0.002, 0.0005, false, 2)
+	if st := g.Status(t0.Add(30*time.Second), 0.005, 2, 6); math.Abs(st.DailyGasSpentBNB-0.0005) > 1e-9 || st.ConsecReverts != 0 {
+		t.Fatalf("expected reconciled gas 0.0005, got %+v", st)
+	}
+
+	// Delayed revert counts toward ConsecReverts and trips breaker when threshold hit
+	var tripped bool
+	g.SetOnTrip(func(string) { tripped = true })
+	_ = g.Reserve(t0.Add(time.Minute), 0.001, 0.005, 1, 6)
+	g.Settle(t0.Add(time.Minute), 0.001, 0, true, false, false, 1)
+	g.ReconcileDelayed(t0.Add(90*time.Second), 0.001, 0.0004, true, 1)
+	if !tripped || !g.Status(t0.Add(90*time.Second), 0.005, 1, 6).CircuitTripped {
+		t.Fatal("expected delayed revert to trip circuit breaker")
+	}
+}

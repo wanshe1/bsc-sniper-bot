@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -305,10 +306,32 @@ func signalWorker(
 			log.Printf("[Risk-PASS] %s (%s | %s) | Score: %d | Tax: %d/%d bps | Liq: %.2f BNB | Latency: %dms -> Executing BUY...",
 				sig.Symbol, sig.Platform, sig.Strategy, rep.Score, rep.BuyTaxBps, rep.SellTaxBps, rep.LiquidityBNB, rep.EvalLatencyMs)
 
-			buyCtx, bcancel := context.WithTimeout(ctx, 30*time.Second)
+			buyCtx, bcancel := context.WithTimeout(ctx, 40*time.Second)
 			buyRes, err := executor.ExecuteBuy(buyCtx, sig, rep)
 			bcancel()
 			if err != nil {
+				var te *trader.ReceiptTimeoutError
+				if errors.As(err, &te) {
+					// Immediately mark token done so it can never be duplicate-bought while receipt reconciles.
+					markDone(sig)
+					rep.RejectReason = fmt.Sprintf("BUY_RECEIPT_PENDING(%s)", te.TxHash)
+					hub.PushSignalFeed(sig, rep, "PENDING")
+					posMgr.ReconcilePendingBuy(
+						sig, rep, te, releaseSlot,
+						func(_ *types.Position) {
+							repCopy := *rep
+							repCopy.RejectReason = ""
+							hub.PushSignalFeed(sig, &repCopy, "BOUGHT")
+						},
+						func(reason string) {
+							repCopy := *rep
+							repCopy.RejectReason = reason
+							hub.PushSignalFeed(sig, &repCopy, "EXEC_ERR")
+							journalDrop(sig, &repCopy, journal.StageSkip, "EXEC_ERR("+reason+")")
+						},
+					)
+					continue
+				}
 				releaseSlot()
 				rep.RejectReason = fmt.Sprintf("EXEC_ERR: %v", err)
 				hub.PushSignalFeed(sig, rep, "EXEC_ERR")

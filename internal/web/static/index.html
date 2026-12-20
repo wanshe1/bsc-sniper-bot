@@ -1361,7 +1361,11 @@ async function buyManualToken() {
       method: 'POST',
       body: JSON.stringify({ token, platform, amount_bnb, force_override: false })
     });
-    showToast(`成功买入 ${res.position.symbol} (${amount_bnb} BNB)，已自动开启止盈止损监控！`);
+    if (res.pending) {
+      showToast(res.message || ('交易已广播待确认 (' + (res.tx_hash || '') + ')，请勿重复点击！'));
+    } else {
+      showToast(`成功买入 ${res.position.symbol} (${amount_bnb} BNB)，已自动开启止盈止损监控！`);
+    }
     refreshOverview();
   } catch (e) {
     showToast(e.message, true);
@@ -1379,7 +1383,11 @@ async function sellPos(position_id, ratio, emergency) {
       method: 'POST',
       body: JSON.stringify({ position_id, ratio, emergency })
     });
-    showToast(`卖出成功！收回 ${res.bnb_received.toFixed(4)} BNB`);
+    if (res.pending) {
+      showToast(res.message || ('卖单已广播待确认 (' + (res.tx_hash || '') + ')，请勿重复点击！'));
+    } else {
+      showToast(`卖出成功！收回 ${res.bnb_received.toFixed(4)} BNB`);
+    }
     refreshOverview();
   } catch (e) {
     showToast('卖出失败: ' + e.message, true);
