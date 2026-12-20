@@ -149,6 +149,7 @@ func tryBuildHotLeaderCandidate(
 	cutoff := now.Add(-time.Duration(winSec) * time.Second)
 	realBuyers := make(map[common.Address]bool)
 	buyerVol := make(map[common.Address]float64)
+	buyerTxs := make(map[common.Address][]common.Hash)
 	var buyBNB, sellBNB float64
 	var buyCnt, sellCnt int
 	for _, t := range tr.trades {
@@ -162,6 +163,7 @@ func tryBuildHotLeaderCandidate(
 			buyCnt++
 			buyBNB += t.bnb
 			buyerVol[t.actor] += t.bnb
+			buyerTxs[t.actor] = appendUniqueTxHash(buyerTxs[t.actor], t.txHash, 8)
 			if t.bnb >= 0.015 {
 				realBuyers[t.actor] = true
 			}
@@ -251,9 +253,10 @@ func tryBuildHotLeaderCandidate(
 		},
 		creator:      tr.creator,
 		hasCreate:    tr.hasCreate,
-		topHolders:   hs,
-		topBuyers:    bs,
-		buyBNB:       buyBNB,
+		topHolders:    hs,
+		topBuyers:     bs,
+		buyerTxHashes: buyerTxs,
+		buyBNB:        buyBNB,
 		winSec:       winSec,
 		circulating:  circ,
 		creatorHold:  tr.holders[tr.creator],
@@ -264,12 +267,97 @@ func tryBuildHotLeaderCandidate(
 	}
 }
 
+func appendUniqueTxHash(list []common.Hash, h common.Hash, limit int) []common.Hash {
+	if h == (common.Hash{}) || len(list) >= limit {
+		return list
+	}
+	for _, x := range list {
+		if x == h {
+			return list
+		}
+	}
+	return append(list, h)
+}
+
+func topBuyersSnapshot(buyerVol map[common.Address]float64, portalAddr common.Address, limit int) []holderShare {
+	bs := make([]holderShare, 0, len(buyerVol))
+	for a, v := range buyerVol {
+		if v <= 0 || a == portalAddr || a == (common.Address{}) {
+			continue
+		}
+		bs = append(bs, holderShare{addr: a, tokens: v})
+	}
+	sort.Slice(bs, func(i, j int) bool { return bs[i].tokens > bs[j].tokens })
+	if len(bs) > limit {
+		bs = bs[:limit]
+	}
+	return bs
+}
+
+func hotBigSellLimitBNB(reserveBNB float64) float64 {
+	lim := reserveBNB * 0.15
+	if lim < 1.20 {
+		return 1.20
+	}
+	return lim
+}
+
+// isMultiUserAggregator checks the real tx.from senders behind a high-share contract buyer.
+// Returns true only when >= 4 unique EOAs sent transactions through the contract and no single sender > 50%.
+func isMultiUserAggregator(ctx context.Context, client *ethclient.Client, txHashes []common.Hash) bool {
+	if client == nil || len(txHashes) < 4 {
+		return false
+	}
+	n := len(txHashes)
+	if n > 8 {
+		n = 8
+	}
+	senders := make([]common.Address, 0, n)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(h common.Hash) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, 1100*time.Millisecond)
+			defer cancel()
+			var raw struct {
+				From string `json:"from"`
+			}
+			if err := client.Client().CallContext(cctx, &raw, "eth_getTransactionByHash", h.Hex()); err != nil || !common.IsHexAddress(raw.From) {
+				return
+			}
+			mu.Lock()
+			senders = append(senders, common.HexToAddress(raw.From))
+			mu.Unlock()
+		}(txHashes[i])
+	}
+	wg.Wait()
+	return isDispersionMultiUser(senders)
+}
+
+func isDispersionMultiUser(senders []common.Address) bool {
+	if len(senders) < 4 {
+		return false
+	}
+	counts := make(map[common.Address]int, len(senders))
+	maxCnt := 0
+	for _, s := range senders {
+		counts[s]++
+		if counts[s] > maxCnt {
+			maxCnt = counts[s]
+		}
+	}
+	return len(counts) >= 4 && maxCnt*2 <= len(senders)
+}
+
 // hotLeaderQualityReject enforces ultra-strict chip dispersion & anti-wash checks for Plan A hot-leader candidates.
 func hotLeaderQualityReject(
 	ctx context.Context,
 	hl config.HotInnerLeaderConfig,
 	startedAt time.Time,
 	c *earlyCandidate,
+	client *ethclient.Client,
 	isContractFn func(context.Context, common.Address) bool,
 ) string {
 	// 1. Order-flow sanity
@@ -281,8 +369,9 @@ func hotLeaderQualityReject(
 			return fmt.Sprintf("HOT_SELL_PRESSURE(recent %.2f BNB sells, 0 buys)", c.recentSell)
 		}
 	}
-	if c.maxSell >= 1.20 {
-		return fmt.Sprintf("HOT_BIG_RECENT_SELL(%.2f BNB >= 1.20)", c.maxSell)
+	bigSellLimit := hotBigSellLimitBNB(c.sig.FlapReserveBNB)
+	if c.maxSell >= bigSellLimit {
+		return fmt.Sprintf("HOT_BIG_RECENT_SELL(%.2f BNB >= %.2f [15%% of %.1f res])", c.maxSell, bigSellLimit, c.sig.FlapReserveBNB)
 	}
 
 	// 2. Strict single-buyer & contract dispersion (only genuine distributed retail FOMO!)
@@ -295,15 +384,18 @@ func hotLeaderQualityReject(
 		if contractCap <= 0 {
 			contractCap = 0.40
 		}
+		maxEOAShare := 0.0
 		for _, b := range c.topBuyers {
 			share := b.tokens / c.buyBNB
 			if share <= eoaCap {
-				c.sig.MaxBuyerShare = share
+				if share > maxEOAShare {
+					maxEOAShare = share
+				}
 				break
 			}
 			isC := isContractFn(ctx, b.addr)
 			if isC {
-				if share > contractCap {
+				if share > contractCap && !isMultiUserAggregator(ctx, client, c.buyerTxHashes[b.addr]) {
 					c.sig.MaxBuyerShare = share
 					return fmt.Sprintf("HOT_CONTRACT_WASH(contract %s %.0f%% > %.0f%%)", b.addr.Hex()[:10], share*100, contractCap*100)
 				}
@@ -312,6 +404,7 @@ func hotLeaderQualityReject(
 			c.sig.MaxBuyerShare = share
 			return fmt.Sprintf("HOT_WHALE_BUYER(EOA %s %.0f%% > %.0f%%)", b.addr.Hex()[:10], share*100, eoaCap*100)
 		}
+		c.sig.MaxBuyerShare = maxEOAShare
 	}
 
 	// 3. Lifetime holder dispersion
@@ -352,6 +445,59 @@ func hotLeaderQualityReject(
 		if hl.MaxTop3HolderShare > 0 && top3 > hl.MaxTop3HolderShare {
 			return fmt.Sprintf("HOT_TOP3_WHALE(top3 hold %.0f%% > %.0f%%)", top3*100, hl.MaxTop3HolderShare*100)
 		}
+	}
+	return ""
+}
+
+// graduationQualityReject prevents GRADUATION_80 from bypassing wash/sell-pressure/whale checks
+// (fixes CHEPE 2026-12-19 where a token rejected by HOT_LEADER was bought 28s later by GRADUATION_80).
+// Also updates c.sig.MaxBuyerShare to the highest non-aggregator EOA share so VaultPortal/routers don't trigger false LOW_SCORE penalties.
+func graduationQualityReject(
+	ctx context.Context,
+	c *earlyCandidate,
+	client *ethclient.Client,
+	isContractFn func(context.Context, common.Address) bool,
+) string {
+	if c.recentSell >= 0.30 {
+		if c.recentBuy > 0 && c.recentSell/c.recentBuy > 0.75 {
+			return fmt.Sprintf("GRAD_SELL_PRESSURE(recent sell/buy=%.2f > 0.75)", c.recentSell/c.recentBuy)
+		}
+		if c.recentBuy <= 0 {
+			return fmt.Sprintf("GRAD_SELL_PRESSURE(recent %.2f BNB sells, 0 buys)", c.recentSell)
+		}
+	}
+	bigSellLim := c.sig.FlapReserveBNB * 0.18
+	if bigSellLim < 1.50 {
+		bigSellLim = 1.50
+	}
+	if c.maxSell >= bigSellLim {
+		return fmt.Sprintf("GRAD_BIG_SELL(%.2f BNB >= %.2f)", c.maxSell, bigSellLim)
+	}
+	if c.buyBNB > 0 && len(c.topBuyers) > 0 {
+		const (
+			eoaCap      = 0.45
+			contractCap = 0.55
+		)
+		maxEOAShare := 0.0
+		for _, b := range c.topBuyers {
+			share := b.tokens / c.buyBNB
+			if share <= eoaCap {
+				if share > maxEOAShare {
+					maxEOAShare = share
+				}
+				break
+			}
+			if isContractFn(ctx, b.addr) {
+				if share > contractCap && !isMultiUserAggregator(ctx, client, c.buyerTxHashes[b.addr]) {
+					c.sig.MaxBuyerShare = share
+					return fmt.Sprintf("GRAD_CONTRACT_WASH(contract %s %.0f%% > %.0f%%)", b.addr.Hex()[:10], share*100, contractCap*100)
+				}
+				continue
+			}
+			c.sig.MaxBuyerShare = share
+			return fmt.Sprintf("GRAD_WHALE_BUYER(EOA %s %.0f%% > %.0f%%)", b.addr.Hex()[:10], share*100, eoaCap*100)
+		}
+		c.sig.MaxBuyerShare = maxEOAShare
 	}
 	return ""
 }

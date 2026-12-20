@@ -25,6 +25,7 @@ type tradeTick struct {
 	ts       time.Time
 	blockNum uint64
 	actor    common.Address
+	txHash   common.Hash
 	bnb      float64
 	isBuy    bool
 }
@@ -46,6 +47,7 @@ type flapTokenTracker struct {
 	earlyAttempts    int
 	lastEarlyAttempt time.Time
 	lastHotAttempt   time.Time
+	lastGradAttempt  time.Time
 	emittedHotLeader bool
 	emittedGrad80    bool
 	lastUpdated      time.Time
@@ -83,9 +85,10 @@ type earlyCandidate struct {
 	sig          *types.TokenSignal
 	creator      common.Address
 	hasCreate    bool
-	topHolders   []holderShare // sorted desc, up to 8
-	topBuyers    []holderShare // 90s buy BNB volume by actor, sorted desc, up to 6
-	buyBNB       float64
+	topHolders    []holderShare // sorted desc, up to 8
+	topBuyers     []holderShare // 90s buy BNB volume by actor, sorted desc, up to 6
+	buyerTxHashes map[common.Address][]common.Hash
+	buyBNB        float64
 	winSec       int
 	circulating  float64
 	creatorHold  float64
@@ -492,6 +495,7 @@ func (m *FlapMonitor) onTokenTrade(lg ethtypes.Log, isBuy bool) {
 		ts:       now,
 		blockNum: lg.BlockNumber,
 		actor:    actor,
+		txHash:   lg.TxHash,
 		bnb:      bnb,
 		isBuy:    isBuy,
 	})
@@ -595,6 +599,7 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 
 	kept := tr.trades[:0]
 	buyerVol := make(map[common.Address]float64)
+	buyerTxs := make(map[common.Address][]common.Hash)
 	realBuyers := make(map[common.Address]bool)
 	blockBuys := make(map[uint64]int)
 	blockBNB := make(map[uint64]float64)
@@ -634,6 +639,7 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 				recentBuy += t.bnb
 			}
 			buyerVol[t.actor] += t.bnb
+			buyerTxs[t.actor] = appendUniqueTxHash(buyerTxs[t.actor], t.txHash, 8)
 			if t.bnb >= 0.015 {
 				realBuyers[t.actor] = true
 			}
@@ -767,9 +773,10 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 				},
 				creator:      tr.creator,
 				hasCreate:    tr.hasCreate,
-				topHolders:   hs,
-				topBuyers:    bs,
-				buyBNB:       buyBNB,
+				topHolders:    hs,
+				topBuyers:     bs,
+				buyerTxHashes: buyerTxs,
+				buyBNB:        buyBNB,
 				winSec:       int(winDur.Seconds()),
 				circulating:  circ,
 				creatorHold:  tr.holders[tr.creator],
@@ -792,8 +799,8 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 		)
 	}
 
-	// Strategy 2: Graduation Snipe (>80% nearing PancakeSwap migration)
-	if notFalling && cand == nil && cfg.GraduationSnipe.Enabled && !tr.emittedGrad80 {
+	// Strategy 2: Graduation Snipe (nearing PancakeSwap migration) — now runs bump/wash/buyer-quality checks outside lock
+	if notFalling && cand == nil && cfg.GraduationSnipe.Enabled && !tr.emittedGrad80 && now.Sub(tr.lastGradAttempt) >= 15*time.Second {
 		gs := cfg.GraduationSnipe
 		sellRatio := 0.0
 		if buyBNB > 0.001 {
@@ -802,24 +809,37 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 		if progress >= gs.MinProgress && progress <= gs.MaxProgress &&
 			buyCnt >= gs.MinRecentBuys &&
 			sellRatio <= gs.MaxSellPressureRatio {
-			tr.emittedGrad80 = true
-			emitSig = &types.TokenSignal{
-				ID:            fmt.Sprintf("flap-grad80-%s-%d", token.Hex()[:10], lg.BlockNumber),
-				Platform:      types.PlatformFlap,
-				Strategy:      types.StrategyFlapGraduation80,
-				Token:         token,
-				Creator:       tr.creator,
-				Name:          tr.name,
-				Symbol:        tr.symbol,
-				MetaCID:       tr.metaCID,
-				FlapProgress:  progress,
-				UniqueBuyers:  uniqueBuyers,
-				BuyCount:      buyCnt,
-				SellCount:     sellCnt,
-				NetInflowBNB:  netInflow,
-				MaxBuyerShare: maxShare,
-				DetectedBlock: lg.BlockNumber,
-				DetectedAt:    now,
+			tr.lastGradAttempt = now
+			bs := topBuyersSnapshot(buyerVol, chainabi.FlapPortalAddr, 6)
+			cand = &earlyCandidate{
+				sig: &types.TokenSignal{
+					ID:             fmt.Sprintf("flap-grad80-%s-%d", token.Hex()[:10], lg.BlockNumber),
+					Platform:       types.PlatformFlap,
+					Strategy:       types.StrategyFlapGraduation80,
+					Token:          token,
+					Creator:        tr.creator,
+					Name:           tr.name,
+					Symbol:         tr.symbol,
+					MetaCID:        tr.metaCID,
+					FlapProgress:   progress,
+					FlapReserveBNB: progress * 16.0,
+					UniqueBuyers:   uniqueBuyers,
+					BuyCount:       buyCnt,
+					SellCount:      sellCnt,
+					NetInflowBNB:   netInflow,
+					MaxBuyerShare:  maxShare,
+					DetectedBlock:  lg.BlockNumber,
+					DetectedAt:     now,
+				},
+				creator:       tr.creator,
+				hasCreate:     tr.hasCreate,
+				topBuyers:     bs,
+				buyerTxHashes: buyerTxs,
+				buyBNB:        buyBNB,
+				winSec:        int(winDur.Seconds()),
+				recentBuy:     recentBuy,
+				recentSell:    recentSell,
+				maxSell:       maxRecentSell,
 			}
 		}
 	}
@@ -832,7 +852,9 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 			reason = bumpReason
 		} else if cand.sig.Strategy == types.StrategyFlapHotLeader {
 			stage = journal.StageHotFilter
-			reason = hotLeaderQualityReject(ctx, hotCfg.InnerLeader, m.startedAt, cand, m.isContract)
+			reason = hotLeaderQualityReject(ctx, hotCfg.InnerLeader, m.startedAt, cand, m.httpClient, m.isContract)
+		} else if cand.sig.Strategy == types.StrategyFlapGraduation80 {
+			reason = graduationQualityReject(ctx, cand, m.httpClient, m.isContract)
 		} else {
 			reason = m.earlyQualityReject(ctx, em, cand)
 		}
@@ -858,13 +880,15 @@ func (m *FlapMonitor) onProgressChanged(ctx context.Context, lg ethtypes.Log) {
 			}
 			return
 		}
-		if cand.sig.Strategy == types.StrategyFlapHotLeader {
-			m.mu.Lock()
-			if tr, ok := m.trackers[token]; ok {
+		m.mu.Lock()
+		if tr, ok := m.trackers[token]; ok {
+			if cand.sig.Strategy == types.StrategyFlapHotLeader {
 				tr.emittedHotLeader = true
+			} else if cand.sig.Strategy == types.StrategyFlapGraduation80 {
+				tr.emittedGrad80 = true
 			}
-			m.mu.Unlock()
 		}
+		m.mu.Unlock()
 		emitSig = cand.sig
 	}
 
@@ -915,7 +939,7 @@ func (m *FlapMonitor) earlyQualityReject(ctx context.Context, em config.FlapMome
 			}
 			isC := m.isContract(ctx, b.addr)
 			if isC {
-				if share > contractCap {
+				if share > contractCap && !isMultiUserAggregator(ctx, m.httpClient, c.buyerTxHashes[b.addr]) {
 					c.sig.MaxBuyerShare = share
 					return fmt.Sprintf("CONTRACT_WASH_DOMINANCE(contract %s %.0f%% of %ds vol > %.0f%%)", b.addr.Hex()[:10], share*100, c.winSec, contractCap*100)
 				}

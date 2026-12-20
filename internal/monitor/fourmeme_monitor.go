@@ -439,6 +439,7 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 		ts:       now,
 		blockNum: lg.BlockNumber,
 		actor:    actor,
+		txHash:   lg.TxHash,
 		bnb:      bnb,
 		isBuy:    isBuy,
 	})
@@ -485,6 +486,7 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 	// Prune rolling window & compute stats
 	kept := tr.trades[:0]
 	buyerVol := make(map[common.Address]float64)
+	buyerTxs := make(map[common.Address][]common.Hash)
 	realBuyers := make(map[common.Address]bool)
 	blockBuys := make(map[uint64]int)
 	blockBNB := make(map[uint64]float64)
@@ -524,6 +526,7 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 				recentBuy += t.bnb
 			}
 			buyerVol[t.actor] += t.bnb
+			buyerTxs[t.actor] = appendUniqueTxHash(buyerTxs[t.actor], t.txHash, 8)
 			if t.bnb >= 0.015 {
 				realBuyers[t.actor] = true
 			}
@@ -650,9 +653,10 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 					},
 					creator:      tr.creator,
 					hasCreate:    tr.hasCreate,
-					topHolders:   hs,
-					topBuyers:    bs,
-					buyBNB:       buyBNB,
+					topHolders:    hs,
+					topBuyers:     bs,
+					buyerTxHashes: buyerTxs,
+					buyBNB:        buyBNB,
 					winSec:       int(winDur.Seconds()),
 					circulating:  circ,
 					creatorHold:  tr.holders[tr.creator],
@@ -675,8 +679,8 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 			)
 		}
 
-		// Strategy 2: Graduation Snipe (>76% nearing PancakeSwap migration)
-		if cand == nil && cfg.GraduationSnipe.Enabled && !tr.emittedGrad80 {
+		// Strategy 2: Graduation Snipe (nearing PancakeSwap migration) — runs bump/wash/buyer-quality checks outside lock
+		if cand == nil && cfg.GraduationSnipe.Enabled && !tr.emittedGrad80 && now.Sub(tr.lastGradAttempt) >= 15*time.Second {
 			gs := cfg.GraduationSnipe
 			sellRatio := 0.0
 			if buyBNB > 0.001 {
@@ -685,24 +689,36 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 			if progress >= gs.MinProgress && progress <= gs.MaxProgress &&
 				buyCnt >= gs.MinRecentBuys &&
 				sellRatio <= gs.MaxSellPressureRatio {
-				tr.emittedGrad80 = true
-				emitSig = &types.TokenSignal{
-					ID:             fmt.Sprintf("fm-grad80-%s-%d", token.Hex()[:10], lg.BlockNumber),
-					Platform:       types.PlatformFourMeme,
-					Strategy:       types.StrategyFourMemeGraduation80,
-					Token:          token,
-					Creator:        tr.creator,
-					Name:           tr.name,
-					Symbol:         tr.symbol,
-					FlapProgress:   progress,
-					FlapReserveBNB: funds,
-					UniqueBuyers:   uniqueBuyers,
-					BuyCount:       buyCnt,
-					SellCount:      sellCnt,
-					NetInflowBNB:   netInflow,
-					MaxBuyerShare:  maxShare,
-					DetectedBlock:  lg.BlockNumber,
-					DetectedAt:     now,
+				tr.lastGradAttempt = now
+				bs := topBuyersSnapshot(buyerVol, chainabi.FourMemeManager2Addr, 6)
+				cand = &earlyCandidate{
+					sig: &types.TokenSignal{
+						ID:             fmt.Sprintf("fm-grad80-%s-%d", token.Hex()[:10], lg.BlockNumber),
+						Platform:       types.PlatformFourMeme,
+						Strategy:       types.StrategyFourMemeGraduation80,
+						Token:          token,
+						Creator:        tr.creator,
+						Name:           tr.name,
+						Symbol:         tr.symbol,
+						FlapProgress:   progress,
+						FlapReserveBNB: funds,
+						UniqueBuyers:   uniqueBuyers,
+						BuyCount:       buyCnt,
+						SellCount:      sellCnt,
+						NetInflowBNB:   netInflow,
+						MaxBuyerShare:  maxShare,
+						DetectedBlock:  lg.BlockNumber,
+						DetectedAt:     now,
+					},
+					creator:       tr.creator,
+					hasCreate:     tr.hasCreate,
+					topBuyers:     bs,
+					buyerTxHashes: buyerTxs,
+					buyBNB:        buyBNB,
+					winSec:        int(winDur.Seconds()),
+					recentBuy:     recentBuy,
+					recentSell:    recentSell,
+					maxSell:       maxRecentSell,
 				}
 			}
 		}
@@ -724,7 +740,9 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 			reason = bumpReason
 		} else if cand.sig.Strategy == types.StrategyFourMemeHotLeader {
 			stage = journal.StageHotFilter
-			reason = hotLeaderQualityReject(ctx, m.getHotConfig().InnerLeader, m.startedAt, cand, m.isContract)
+			reason = hotLeaderQualityReject(ctx, m.getHotConfig().InnerLeader, m.startedAt, cand, m.httpClient, m.isContract)
+		} else if cand.sig.Strategy == types.StrategyFourMemeGraduation80 {
+			reason = graduationQualityReject(ctx, cand, m.httpClient, m.isContract)
 		} else {
 			reason = m.earlyQualityReject(ctx, em, cand)
 		}
@@ -748,13 +766,15 @@ func (m *FourMemeMonitor) onTokenTrade(ctx context.Context, lg ethtypes.Log, isB
 			}
 			return
 		}
-		if cand.sig.Strategy == types.StrategyFourMemeHotLeader {
-			m.mu.Lock()
-			if tr, ok := m.trackers[token]; ok {
+		m.mu.Lock()
+		if tr, ok := m.trackers[token]; ok {
+			if cand.sig.Strategy == types.StrategyFourMemeHotLeader {
 				tr.emittedHotLeader = true
+			} else if cand.sig.Strategy == types.StrategyFourMemeGraduation80 {
+				tr.emittedGrad80 = true
 			}
-			m.mu.Unlock()
 		}
+		m.mu.Unlock()
 		emitSig = cand.sig
 	}
 
@@ -799,7 +819,7 @@ func (m *FourMemeMonitor) earlyQualityReject(ctx context.Context, em config.Flap
 			}
 			isC := m.isContract(ctx, b.addr)
 			if isC {
-				if share > contractCap {
+				if share > contractCap && !isMultiUserAggregator(ctx, m.httpClient, c.buyerTxHashes[b.addr]) {
 					c.sig.MaxBuyerShare = share
 					return fmt.Sprintf("CONTRACT_WASH_DOMINANCE(contract %s %.0f%% of %ds vol > %.0f%%)", b.addr.Hex()[:10], share*100, c.winSec, contractCap*100)
 				}

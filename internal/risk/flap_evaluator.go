@@ -36,6 +36,15 @@ type FlapEvaluator struct {
 
 	mu             sync.Mutex
 	creatorHistory map[common.Address][]time.Time
+
+	ipfsMu           sync.Mutex
+	ipfsCache        map[string]ipfsCacheEntry
+	ipfsCooldownTill time.Time
+}
+
+type ipfsCacheEntry struct {
+	socials []string
+	at      time.Time
 }
 
 func NewFlapEvaluator(ethClient *ethclient.Client, cfg config.FlapConfig, ipfsGateway string) *FlapEvaluator {
@@ -51,6 +60,7 @@ func NewFlapEvaluator(ethClient *ethclient.Client, cfg config.FlapConfig, ipfsGa
 		ipfsGateway:    ipfsGateway,
 		httpClient:     &http.Client{Timeout: 1500 * time.Millisecond},
 		creatorHistory: make(map[common.Address][]time.Time),
+		ipfsCache:      make(map[string]ipfsCacheEntry),
 	}
 }
 
@@ -183,7 +193,7 @@ func (e *FlapEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal) *t
 		}()
 	}
 
-	if sig.MetaCID != "" {
+	if sig.MetaCID != "" && (cfg.Risk.RequireSocials || strings.HasPrefix(strings.TrimSpace(sig.MetaCID), "{")) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -287,8 +297,12 @@ func (e *FlapEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal) *t
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("High single buyer share %.0f%%", sig.MaxBuyerShare*100))
 	}
 
-	if sig.Strategy == types.StrategyFlapGraduation80 && state.Progress >= 0.80 {
-		rep.Score += 12
+	if sig.Strategy == types.StrategyFlapGraduation80 {
+		if state.Progress >= 0.80 {
+			rep.Score += 12
+		} else if state.Progress >= 0.74 {
+			rep.Score += 6
+		}
 	}
 	if rep.LiquidityBNB >= 2.0 {
 		rep.Score += 5
@@ -309,12 +323,25 @@ func (e *FlapEvaluator) Evaluate(ctx context.Context, sig *types.TokenSignal) *t
 func (e *FlapEvaluator) fetchIPFSSocials(ctx context.Context, meta string) []string {
 	cid := strings.TrimSpace(meta)
 	cid = strings.TrimPrefix(cid, "ipfs://")
-	if cid == "" || strings.HasPrefix(cid, "{") {
-		if strings.HasPrefix(cid, "{") {
-			return extractSocialFields([]byte(cid))
-		}
+	if cid == "" {
 		return nil
 	}
+	if strings.HasPrefix(cid, "{") {
+		return extractSocialFields([]byte(cid))
+	}
+
+	now := time.Now()
+	e.ipfsMu.Lock()
+	if ent, ok := e.ipfsCache[cid]; ok && now.Sub(ent.at) < 30*time.Minute {
+		e.ipfsMu.Unlock()
+		return ent.socials
+	}
+	if now.Before(e.ipfsCooldownTill) {
+		e.ipfsMu.Unlock()
+		return nil
+	}
+	e.ipfsMu.Unlock()
+
 	url := e.ipfsGateway + cid
 	if strings.HasPrefix(cid, "http://") || strings.HasPrefix(cid, "https://") {
 		url = cid
@@ -328,6 +355,13 @@ func (e *FlapEvaluator) fetchIPFSSocials(ctx context.Context, meta string) []str
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		e.ipfsMu.Lock()
+		e.ipfsCooldownTill = time.Now().Add(5 * time.Minute)
+		e.ipfsMu.Unlock()
+		log.Printf("[WARN] IPFS metadata HTTP 429 on gateway; backing off 5m (%s)", cid)
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("[WARN] IPFS metadata HTTP %d for %s", resp.StatusCode, cid)
 		return nil
@@ -336,7 +370,14 @@ func (e *FlapEvaluator) fetchIPFSSocials(ctx context.Context, meta string) []str
 	if err != nil {
 		return nil
 	}
-	return extractSocialFields(body)
+	links := extractSocialFields(body)
+	e.ipfsMu.Lock()
+	if e.ipfsCache == nil || len(e.ipfsCache) >= 1024 {
+		e.ipfsCache = make(map[string]ipfsCacheEntry, 128)
+	}
+	e.ipfsCache[cid] = ipfsCacheEntry{socials: links, at: time.Now()}
+	e.ipfsMu.Unlock()
+	return links
 }
 
 func extractSocialFields(raw []byte) []string {
