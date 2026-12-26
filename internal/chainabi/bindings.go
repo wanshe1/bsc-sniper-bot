@@ -56,6 +56,9 @@ var (
 
 	TopicPancakeV2PairCreated = crypto.Keccak256Hash([]byte("PairCreated(address,address,address,uint256)"))
 	TopicPancakeV3PoolCreated = crypto.Keccak256Hash([]byte("PoolCreated(address,address,uint24,int24,address)"))
+
+	TopicERC20Transfer  = crypto.Keccak256Hash([]byte("Transfer(address,address,uint256)"))
+	TopicWBNBWithdrawal = crypto.Keccak256Hash([]byte("Withdrawal(address,uint256)"))
 )
 
 var (

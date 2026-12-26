@@ -677,27 +677,25 @@ func (e *Executor) ExecuteBuyWithSlippage(ctx context.Context, sig *types.TokenS
 		return nil, fmt.Errorf("buy tx reverted on-chain: %s", txHash)
 	}
 
-	gasBNB := float64(0)
-	if receipt.EffectiveGasPrice != nil {
-		gasFeeWei := new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed))
-		gasBNB = chainabi.WeiToBNB(gasFeeWei)
-	}
+	gasBNB := e.receiptGasBNB(receipt, nil)
 
-	var received *big.Int
+	received := extractBuyTokensFromReceipt(sig.Token, walletAddr, receipt)
 	var lastBalErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(500 * time.Millisecond)
-		}
-		balAfter, err := e.erc20Balance(ctx, sig.Token, walletAddr)
-		if err != nil {
-			lastBalErr = err
-			continue
-		}
-		diff := new(big.Int).Sub(balAfter, balBefore)
-		if diff.Sign() > 0 {
-			received = diff
-			break
+	if received == nil || received.Sign() <= 0 {
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				time.Sleep(500 * time.Millisecond)
+			}
+			balAfter, err := e.erc20Balance(ctx, sig.Token, walletAddr)
+			if err != nil {
+				lastBalErr = err
+				continue
+			}
+			diff := new(big.Int).Sub(balAfter, balBefore)
+			if diff.Sign() > 0 {
+				received = diff
+				break
+			}
 		}
 	}
 	if received == nil || received.Sign() <= 0 {
@@ -941,19 +939,18 @@ func (e *Executor) ExecuteSell(
 		return nil, fmt.Errorf("sell tx reverted: %s", txHash)
 	}
 
-	gasBNB := 0.0
-	if receipt.EffectiveGasPrice != nil {
-		gasBNB = chainabi.WeiToBNB(new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed)))
-	}
+	gasBNB := e.receiptGasBNB(receipt, nil)
 
+	var unwrapReceipt *ethtypes.Receipt
 	if pos.Platform == types.PlatformPancakeV3 {
 		if wbnbBal, wErr := e.erc20Balance(ctx, chainabi.WBNBAddr, walletAddr); wErr == nil && wbnbBal.Sign() > 0 {
 			if uwData, uErr := chainabi.ERC20ABI.Pack("withdraw", wbnbBal); uErr == nil {
 				uwHash, uwRec, uwErr := e.sendAndConfirmLocked(ctx, chainabi.WBNBAddr, big.NewInt(0), uwData, 90000, false)
 				if uwErr != nil {
 					log.Printf("[WARN] PancakeV3 WBNB unwrap failed for %s: %v", pos.Symbol, uwErr)
-				} else if uwRec != nil && uwRec.EffectiveGasPrice != nil {
-					gasBNB += chainabi.WeiToBNB(new(big.Int).Mul(uwRec.EffectiveGasPrice, new(big.Int).SetUint64(uwRec.GasUsed)))
+				} else if uwRec != nil {
+					unwrapReceipt = uwRec
+					gasBNB += e.receiptGasBNB(uwRec, nil)
 					if uwRec.Status != ethtypes.ReceiptStatusSuccessful {
 						log.Printf("[WARN] PancakeV3 WBNB unwrap reverted: %s", uwHash)
 					}
@@ -962,21 +959,27 @@ func (e *Executor) ExecuteSell(
 		}
 	}
 
-	bnbAfter, bAfterErr := e.httpClient.BalanceAt(ctx, walletAddr, nil)
-	e.txMu.Unlock()
-
-	var bnbGot float64
-	if bBeforeErr == nil && bAfterErr == nil && bnbBefore != nil && bnbAfter != nil {
-		if bnbAfter.Cmp(bnbBefore) > 0 {
-			bnbGot = chainabi.WeiToBNB(new(big.Int).Sub(bnbAfter, bnbBefore))
+	var bnbAfter *big.Int
+	var bAfterErr error
+	grossFromLogs := extractSellGrossBNBFromReceipt(pos.Platform, pos.Token, walletAddr, receipt, unwrapReceipt)
+	if grossFromLogs == nil || grossFromLogs.Sign() <= 0 {
+		targetBlock := receipt.BlockNumber
+		if unwrapReceipt != nil && unwrapReceipt.BlockNumber != nil {
+			targetBlock = unwrapReceipt.BlockNumber
 		}
-	} else if quotedT0 != nil {
-		log.Printf("[WARN] Sell balance delta unavailable for %s (bErr=%v/%v), estimating from quote", pos.Symbol, bBeforeErr, bAfterErr)
-		bnbGot = chainabi.WeiToBNB(quotedT0) - gasBNB
-		if bnbGot < 0 {
-			bnbGot = 0
+		bnbAfter, bAfterErr = e.httpClient.BalanceAt(ctx, walletAddr, targetBlock)
+		if bAfterErr != nil || bnbAfter == nil {
+			bnbAfter, bAfterErr = e.httpClient.BalanceAt(ctx, walletAddr, nil)
 		}
 	}
+	e.txMu.Unlock()
+
+	bnbGot := e.resolveSellProceedsBNB(
+		ctx, pos.Platform, pos.Token, walletAddr, pos.Symbol,
+		receipt, unwrapReceipt, grossFromLogs,
+		bnbBefore, bBeforeErr, bnbAfter, bAfterErr,
+		quotedT0, gasBNB, false,
+	)
 
 	return &SellResult{
 		BNBReceived: bnbGot,
@@ -1357,20 +1360,22 @@ func (e *Executor) ReconcileBuyReceipt(ctx context.Context, te *ReceiptTimeoutEr
 	if balBefore == nil {
 		balBefore = big.NewInt(0)
 	}
-	var received *big.Int
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(500 * time.Millisecond)
-		}
-		bctx, bcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		balAfter, bErr := e.erc20Balance(bctx, te.Token, walletAddr)
-		bcancel()
-		if bErr != nil {
-			continue
-		}
-		if diff := new(big.Int).Sub(balAfter, balBefore); diff.Sign() > 0 {
-			received = diff
-			break
+	received := extractBuyTokensFromReceipt(te.Token, walletAddr, rec)
+	if received == nil || received.Sign() <= 0 {
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				time.Sleep(500 * time.Millisecond)
+			}
+			bctx, bcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			balAfter, bErr := e.erc20Balance(bctx, te.Token, walletAddr)
+			bcancel()
+			if bErr != nil {
+				continue
+			}
+			if diff := new(big.Int).Sub(balAfter, balBefore); diff.Sign() > 0 {
+				received = diff
+				break
+			}
 		}
 	}
 	if received == nil || received.Sign() <= 0 {
@@ -1426,11 +1431,28 @@ func (e *Executor) ReconcileSellReceipt(ctx context.Context, pos *types.Position
 		return "reverted", nil, nil
 	}
 
-	if pos != nil && pos.Platform == types.PlatformPancakeV3 {
+	platform := te.Platform
+	token := te.Token
+	sym := token.Hex()
+	if pos != nil {
+		if platform == "" {
+			platform = pos.Platform
+		}
+		if token == (common.Address{}) {
+			token = pos.Token
+		}
+		if pos.Symbol != "" {
+			sym = pos.Symbol
+		}
+	}
+
+	var unwrapReceipt *ethtypes.Receipt
+	if platform == types.PlatformPancakeV3 {
 		wctx, wcancel := context.WithTimeout(context.Background(), 30*time.Second)
 		if wbnbBal, wErr := e.erc20Balance(wctx, chainabi.WBNBAddr, walletAddr); wErr == nil && wbnbBal.Sign() > 0 {
 			if uwData, uErr := chainabi.ERC20ABI.Pack("withdraw", wbnbBal); uErr == nil {
 				if _, uwRec, uwErr := e.sendAndConfirm(wctx, chainabi.WBNBAddr, big.NewInt(0), uwData, 90000, false); uwErr == nil && uwRec != nil {
+					unwrapReceipt = uwRec
 					gasBNB += e.receiptGasBNB(uwRec, te.GasPrice)
 				}
 			}
@@ -1438,24 +1460,15 @@ func (e *Executor) ReconcileSellReceipt(ctx context.Context, pos *types.Position
 		wcancel()
 	}
 
-	var bnbGot float64
-	if te.QuotedT0 != nil && te.QuotedT0.Sign() > 0 {
-		bnbGot = chainabi.WeiToBNB(te.QuotedT0) - gasBNB
-		if bnbGot < 0 {
-			bnbGot = 0
-		}
-	}
-	if te.BNBBefore != nil {
-		bctx, bcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		bnbAfter, bErr := e.httpClient.BalanceAt(bctx, walletAddr, nil)
-		bcancel()
-		if bErr == nil && bnbAfter != nil && bnbAfter.Cmp(te.BNBBefore) > 0 {
-			delta := chainabi.WeiToBNB(new(big.Int).Sub(bnbAfter, te.BNBBefore))
-			if te.QuotedT0 == nil || te.QuotedT0.Sign() == 0 || delta <= chainabi.WeiToBNB(te.QuotedT0)*1.5 {
-				bnbGot = delta
-			}
-		}
-	}
+	grossFromLogs := extractSellGrossBNBFromReceipt(platform, token, walletAddr, rec, unwrapReceipt)
+	bctx, bcancel := context.WithTimeout(context.Background(), 4*time.Second)
+	bnbGot := e.resolveSellProceedsBNB(
+		bctx, platform, token, walletAddr, sym,
+		rec, unwrapReceipt, grossFromLogs,
+		te.BNBBefore, nil, nil, nil,
+		te.QuotedT0, gasBNB, true,
+	)
+	bcancel()
 
 	sold := te.SellAmount
 	if sold == nil {
@@ -1467,6 +1480,238 @@ func (e *Executor) ReconcileSellReceipt(ctx context.Context, pos *types.Position
 		TokensSold:  new(big.Int).Set(sold),
 		TxHash:      te.TxHash,
 	}, nil
+}
+
+// extractSellGrossBNBFromReceipt parses exact gross BNB proceeds (in wei, before tx gas fee) directly from
+// on-chain receipt logs so sell accounting is immune to RPC load-balancer block skew and concurrent transfers.
+func extractSellGrossBNBFromReceipt(
+	platform types.Platform,
+	token, wallet common.Address,
+	rec, unwrapRec *ethtypes.Receipt,
+) *big.Int {
+	if rec == nil {
+		return nil
+	}
+	switch platform {
+	case types.PlatformPancakeV2:
+		// PancakeV2Router.swapExactTokensForETHSupportingFeeOnTransferTokens calls WBNB.withdraw(amountOut)
+		// after all token _transfer hooks complete, so the LAST WBNB Withdrawal(PancakeV2Router, wad) is exact.
+		var lastWad *big.Int
+		for _, lg := range rec.Logs {
+			if lg == nil || lg.Address != chainabi.WBNBAddr || len(lg.Topics) < 2 || len(lg.Data) < 32 {
+				continue
+			}
+			if lg.Topics[0] != chainabi.TopicWBNBWithdrawal {
+				continue
+			}
+			if common.BytesToAddress(lg.Topics[1].Bytes()) != chainabi.PancakeV2RouterAddr {
+				continue
+			}
+			wad := new(big.Int).SetBytes(lg.Data[:32])
+			if wad.Sign() > 0 {
+				lastWad = wad
+			}
+		}
+		return lastWad
+
+	case types.PlatformPancakeV3:
+		// exactInputSingle sends WBNB directly to wallet; sum WBNB Transfer(_, wallet, wad) in swap receipt.
+		// This stays accurate even if wallet held prior WBNB dust or if the follow-up unwrap tx failed.
+		total := big.NewInt(0)
+		for _, lg := range rec.Logs {
+			if lg == nil || lg.Address != chainabi.WBNBAddr || len(lg.Topics) < 3 || len(lg.Data) < 32 {
+				continue
+			}
+			if lg.Topics[0] != chainabi.TopicERC20Transfer {
+				continue
+			}
+			if common.BytesToAddress(lg.Topics[2].Bytes()) == wallet {
+				total.Add(total, new(big.Int).SetBytes(lg.Data[:32]))
+			}
+		}
+		if total.Sign() > 0 {
+			return total
+		}
+		if unwrapRec != nil {
+			for _, lg := range unwrapRec.Logs {
+				if lg == nil || lg.Address != chainabi.WBNBAddr || len(lg.Topics) < 2 || len(lg.Data) < 32 {
+					continue
+				}
+				if lg.Topics[0] == chainabi.TopicWBNBWithdrawal && common.BytesToAddress(lg.Topics[1].Bytes()) == wallet {
+					total.Add(total, new(big.Int).SetBytes(lg.Data[:32]))
+				}
+			}
+			if total.Sign() > 0 {
+				return total
+			}
+		}
+		return nil
+
+	case types.PlatformFlap:
+		// FlapPortal TokenSold(ts, token, seller, amount, eth, fee, postPrice):
+		// Verified on-chain that `eth` (word 4) is already net of protocol fee paid to seller.
+		total := big.NewInt(0)
+		for _, lg := range rec.Logs {
+			if lg == nil || lg.Address != chainabi.FlapPortalAddr || len(lg.Topics) < 1 || len(lg.Data) < 7*32 {
+				continue
+			}
+			if lg.Topics[0] != chainabi.TopicFlapTokenSold {
+				continue
+			}
+			evToken := common.BytesToAddress(lg.Data[1*32 : 2*32])
+			evSeller := common.BytesToAddress(lg.Data[2*32 : 3*32])
+			if evToken == token && evSeller == wallet {
+				total.Add(total, new(big.Int).SetBytes(lg.Data[4*32:5*32]))
+			}
+		}
+		if total.Sign() > 0 {
+			return total
+		}
+		return nil
+
+	case types.PlatformFourMeme:
+		// FourMeme TokenManager2 TokenSale(token, account, price, amount, cost, fee, offers, funds):
+		// Verified on-chain that seller receives exact `cost - fee` (word 4 minus word 5).
+		total := big.NewInt(0)
+		for _, lg := range rec.Logs {
+			if lg == nil || lg.Address != chainabi.FourMemeManager2Addr || len(lg.Topics) < 1 || len(lg.Data) < 8*32 {
+				continue
+			}
+			if lg.Topics[0] != chainabi.TopicFourMemeTokenSale {
+				continue
+			}
+			evToken := common.BytesToAddress(lg.Data[0*32 : 1*32])
+			evAccount := common.BytesToAddress(lg.Data[1*32 : 2*32])
+			if evToken == token && evAccount == wallet {
+				cost := new(big.Int).SetBytes(lg.Data[4*32 : 5*32])
+				fee := new(big.Int).SetBytes(lg.Data[5*32 : 6*32])
+				if cost.Cmp(fee) > 0 {
+					total.Add(total, new(big.Int).Sub(cost, fee))
+				}
+			}
+		}
+		if total.Sign() > 0 {
+			return total
+		}
+		return nil
+	}
+	return nil
+}
+
+// extractBuyTokensFromReceipt parses exact net ERC20 tokens credited to wallet from buy receipt Transfer logs.
+func extractBuyTokensFromReceipt(token, wallet common.Address, rec *ethtypes.Receipt) *big.Int {
+	if rec == nil || token == (common.Address{}) || wallet == (common.Address{}) {
+		return nil
+	}
+	net := big.NewInt(0)
+	for _, lg := range rec.Logs {
+		if lg == nil || lg.Address != token || len(lg.Topics) < 3 || len(lg.Data) < 32 {
+			continue
+		}
+		if lg.Topics[0] != chainabi.TopicERC20Transfer {
+			continue
+		}
+		from := common.BytesToAddress(lg.Topics[1].Bytes())
+		to := common.BytesToAddress(lg.Topics[2].Bytes())
+		val := new(big.Int).SetBytes(lg.Data[:32])
+		if to == wallet && from != wallet {
+			net.Add(net, val)
+		} else if from == wallet && to != wallet {
+			net.Sub(net, val)
+		}
+	}
+	if net.Sign() > 0 {
+		return net
+	}
+	return nil
+}
+
+// resolveSellProceedsBNB determines net wallet BNB proceeds (after gas) using a 3-tier hierarchy:
+// 1. Exact receipt log payout minus gasBNB (immune to RPC skew & concurrent balance changes).
+// 2. BalanceAt delta at receipt block / retried latest (with optional 1.5x cap on delayed reconciles).
+// 3. Quoted T0 fallback minus gasBNB when RPC balance reads lag or fail (prevents silent 0.0000 BNB writes).
+func (e *Executor) resolveSellProceedsBNB(
+	ctx context.Context,
+	platform types.Platform,
+	token, walletAddr common.Address,
+	symbol string,
+	rec, unwrapRec *ethtypes.Receipt,
+	grossFromLogs *big.Int,
+	bnbBefore *big.Int,
+	bBeforeErr error,
+	bnbAfter *big.Int,
+	bAfterErr error,
+	quotedT0 *big.Int,
+	gasBNB float64,
+	delayed bool,
+) float64 {
+	if grossFromLogs != nil && grossFromLogs.Sign() > 0 {
+		net := chainabi.WeiToBNB(grossFromLogs) - gasBNB
+		if net < 0 {
+			net = 0
+		}
+		return net
+	}
+
+	if bBeforeErr == nil && bnbBefore != nil {
+		if bAfterErr != nil || bnbAfter == nil || bnbAfter.Cmp(bnbBefore) <= 0 {
+			var targetBlock *big.Int
+			if unwrapRec != nil && unwrapRec.BlockNumber != nil {
+				targetBlock = unwrapRec.BlockNumber
+			} else if rec != nil && rec.BlockNumber != nil {
+				targetBlock = rec.BlockNumber
+			}
+			for attempt := 0; attempt < 3; attempt++ {
+				if attempt > 0 {
+					select {
+					case <-ctx.Done():
+						break
+					case <-time.After(500 * time.Millisecond):
+					}
+					if ctx.Err() != nil {
+						break
+					}
+				}
+				var cur *big.Int
+				var err error
+				if attempt == 0 && targetBlock != nil && bnbAfter == nil {
+					cur, err = e.httpClient.BalanceAt(ctx, walletAddr, targetBlock)
+					if err != nil || cur == nil {
+						cur, err = e.httpClient.BalanceAt(ctx, walletAddr, nil)
+					}
+				} else {
+					cur, err = e.httpClient.BalanceAt(ctx, walletAddr, nil)
+				}
+				if err != nil {
+					bAfterErr = err
+					continue
+				}
+				bnbAfter = cur
+				bAfterErr = nil
+				if bnbAfter.Cmp(bnbBefore) > 0 {
+					break
+				}
+			}
+		}
+
+		if bAfterErr == nil && bnbAfter != nil && bnbAfter.Cmp(bnbBefore) > 0 {
+			delta := chainabi.WeiToBNB(new(big.Int).Sub(bnbAfter, bnbBefore))
+			if !delayed || quotedT0 == nil || quotedT0.Sign() == 0 || delta <= chainabi.WeiToBNB(quotedT0)*1.5 {
+				return delta
+			}
+		}
+	}
+
+	if quotedT0 != nil && quotedT0.Sign() > 0 {
+		log.Printf("[WARN] Sell proceeds log & balance delta unavailable for %s (platform=%s bErr=%v/%v), estimating from quote",
+			symbol, platform, bBeforeErr, bAfterErr)
+		est := chainabi.WeiToBNB(quotedT0) - gasBNB
+		if est < 0 {
+			est = 0
+		}
+		return est
+	}
+	return 0
 }
 
 func (e *Executor) erc20Balance(ctx context.Context, token, holder common.Address) (*big.Int, error) {
